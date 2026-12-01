@@ -64,13 +64,13 @@ from vllm_omni.model_executor.models.duplexio.stream_gdn import (
     gdn_gates,
 )
 
-# Columns of a pass's packed per-position addressing: the RoPE row, the KV
-# write (a slot within a region, -1 for none, and the region:
-# ``flat_plan.Region``), then attention and GDN metadata.
-ROPE, WRITE, WRITE_REGION = 0, 1, 2
-ATTENTION = slice(3, 3 + ATTENTION_COLUMNS)
-GDN = slice(3 + ATTENTION_COLUMNS, 3 + ATTENTION_COLUMNS + GDN_COLUMNS)
-STEP_COLUMNS = 3 + ATTENTION_COLUMNS + GDN_COLUMNS
+# Columns of a pass's packed per-position addressing: the two RoPE clocks
+# (T = audio, H/W = text), the KV write (a slot within a region, -1 for none,
+# and the region: ``flat_plan.Region``), then attention and GDN metadata.
+ROPE_AUDIO, ROPE_TEXT, WRITE, WRITE_REGION = 0, 1, 2, 3
+ATTENTION = slice(4, 4 + ATTENTION_COLUMNS)
+GDN = slice(4 + ATTENTION_COLUMNS, 4 + ATTENTION_COLUMNS + GDN_COLUMNS)
+STEP_COLUMNS = 4 + ATTENTION_COLUMNS + GDN_COLUMNS
 
 
 class FlatStep:
@@ -85,7 +85,7 @@ class FlatStep:
 
     def __init__(self, max_tokens: int, device: torch.device) -> None:
         self.positions = torch.zeros(max_tokens, STEP_COLUMNS, dtype=torch.int32, device=device)
-        self.rope = torch.zeros(max_tokens, dtype=torch.long, device=device)
+        self.rope = torch.zeros(3, max_tokens, dtype=torch.long, device=device)
         self.requests = torch.zeros(
             max_tokens // FRAME_POSITIONS + 1, GDN_REQUEST_COLUMNS, dtype=torch.int32, device=device
         )
@@ -96,7 +96,9 @@ class FlatStep:
         """``positions`` ``(tokens, STEP_COLUMNS)`` and ``requests`` ``(requests, GDN_REQUEST_COLUMNS)`` int32."""
         tokens = positions.shape[0]
         self.positions[:tokens].copy_(positions)
-        self.rope[:tokens].copy_(positions[:, ROPE])
+        self.rope[0, :tokens].copy_(positions[:, ROPE_AUDIO])
+        self.rope[1, :tokens].copy_(positions[:, ROPE_TEXT])
+        self.rope[2, :tokens].copy_(positions[:, ROPE_TEXT])
         self.requests[: requests.shape[0]].copy_(requests)
         self.num_requests = requests.shape[0]
 
@@ -549,7 +551,7 @@ class DuplexIOQwenDecoderLayer(nn.Module):
 
 @support_torch_compile(
     dynamic_arg_dims={
-        "positions": 0,
+        "positions": -1,
         "inputs_embeds": 0,
     }
 )

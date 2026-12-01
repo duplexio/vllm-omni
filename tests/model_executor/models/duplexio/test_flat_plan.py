@@ -113,6 +113,91 @@ def test_planned_ranges_match_the_reference_window(window: int) -> None:
     assert rows_seen[:15] == [0, 1, 2, 3, 3] + [3] * 5 + [3] * 5
 
 
+@pytest.mark.parametrize("window", [2, 3, 50])
+def test_v12_planned_ranges_and_rubato_clocks(window: int) -> None:
+    """v12+: all-to-all over real cells within BOS/LIVE frames, BOS advances row, and RUBATO-Split clocks."""
+    cursor = Cursor()
+    planner = FramePlanner(cursor, audio_window_frames=window, max_persistent_keys=1000, frame_block_causal_rubato=True)
+    script: list[tuple[Frame, dict[int, int] | None]] = [
+        (Frame(FrameKind.TEXT, ((PROMPT, 0), (PROMPT, 1), (SYSTEM, 5))), None),
+        (Frame(FrameKind.BOS), None),
+        (Frame(FrameKind.LIVE), {}),
+        (Frame(FrameKind.LIVE), {USER: 7, AGENT: 8}),
+        (Frame(FrameKind.LIVE), {}),
+        (Frame(FrameKind.TEXT, ((SYSTEM, 21), (SYSTEM, 22))), None),
+        (Frame(FrameKind.BOS), None),
+        (Frame(FrameKind.LIVE), {AGENT: 41}),
+    ]
+    positions, entries, keys = [], [], {}
+    for frame, tokens in script:
+        live_rows = cursor.live_rows
+        planned = planner.plan(frame, tokens)
+        assert len(planned) == FRAME_POSITIONS
+        for position in planned:
+            clock = live_rows + (frame.kind != FrameKind.TEXT)
+            text = position.embed == Embed.TOKEN
+            pinned = frame.kind == FrameKind.TEXT and position.embed == Embed.AGENT_AUDIO
+            entries.append((position.rope, clock, position.gdn_real, text, pinned))
+            if position.gdn_real:
+                keys[(position.region, position.write, len(keys))] = len(positions)
+            positions.append(position)
+
+    # Reference visibility: block-causal by causal step (position.rope), queries invisible to others.
+    # NOOP padding inside a TEXT frame sits before later frames and is never read.
+    for index, position in enumerate(positions):
+        if position.embed == Embed.NOOP:
+            continue
+        q_row, q_clock, _, _, _ = entries[index]
+        expected = set()
+        for key, (k_row, k_clock, k_real, k_text, k_pinned) in enumerate(entries):
+            if k_row > q_row:
+                continue
+            if not k_real and key != index:
+                continue
+            if k_text or k_pinned or q_clock - k_clock <= window:
+                expected.add(key)
+        audio_start, audio_end, bos_start, bos_end, persistent_start, persistent_end = position.ranges
+        seen = set()
+        for region, start, end in (
+            (Region.RING, audio_start, audio_end),
+            (Region.BOS, bos_start, bos_end),
+            (Region.PERSISTENT, persistent_start, persistent_end),
+        ):
+            for logical in range(start, end):
+                slot = logical % planner.ring_slots if region != Region.PERSISTENT else logical
+                writers = [
+                    writer
+                    for (key_region, key_slot, _), writer in keys.items()
+                    if key_region == region and key_slot == slot and entries[writer][0] <= q_row
+                ]
+                seen.add(max(writers))
+        if position.own_key:
+            seen.add(index)
+        assert seen == expected, (index, sorted(seen ^ expected))
+
+    # Check causal rows (BOS takes its own row 3 before live row 4) and decoupled RUBATO clocks.
+    # Frame 0 (TEXT: prompt0, prompt1, sys5, noop, noop): rows [0, 1, 2, 3, 3]
+    # Frame 1 (BOS): row 3, audio_rope=1, text_rope=2 (paused)
+    # Frame 2 (LIVE silent): row 4, audio_rope=1, text_rope=2 (paused)
+    # Frame 3 (LIVE with tokens): row 5, audio_rope=2, text_rope=3
+    # Frame 4 (LIVE silent): row 6, audio_rope=3, text_rope=3 (paused)
+    # Frame 5 (TEXT tool burst: sys21, sys22, ...): rows [7, 8, ...], audio_rope=3 (paused!), text_rope=[4, 5, ...]
+    # Frame 6 (BOS): row 9, audio_rope=4, text_rope=5 (paused)
+    # Frame 7 (LIVE with token): row 10, audio_rope=4, text_rope=6
+    assert [p.rope for p in positions[:15]] == [0, 1, 2, 3, 3] + [3] * 5 + [4] * 5
+    assert [(p.audio_rope, p.text_rope) for p in positions[:3]] == [(0, 0), (0, 1), (0, 2)]
+    assert (positions[5].audio_rope, positions[5].text_rope) == (1, 2)  # BOS
+    assert (positions[10].audio_rope, positions[10].text_rope) == (1, 2)  # live silent
+    assert (positions[15].audio_rope, positions[15].text_rope) == (2, 3)  # live with tokens
+    assert (positions[20].audio_rope, positions[20].text_rope) == (3, 3)  # live silent
+    assert [(positions[25].audio_rope, positions[25].text_rope), (positions[26].audio_rope, positions[26].text_rope)] == [
+        (3, 4),
+        (3, 5),
+    ]  # tool burst: audio paused at 3!
+    assert (positions[30].audio_rope, positions[30].text_rope) == (4, 5)  # BOS after tool burst
+    assert (positions[35].audio_rope, positions[35].text_rope) == (4, 6)  # resumed live: audio=4 (equidistant!)
+
+
 def test_frames_step_their_streams() -> None:
     planner = FramePlanner(Cursor(), audio_window_frames=10, max_persistent_keys=100)
     bos = planner.plan(Frame(FrameKind.BOS))

@@ -55,6 +55,11 @@ class DuplexIOConfig(PretrainedConfig):
         """Whether each call is the teacher chat's whole block, ending at ``</tool_call>`` (exports from v11)."""
         return self.duplexio_export_version >= 11
 
+    @property
+    def frame_block_causal_rubato(self) -> bool:
+        """Frame-block-causal attention, BOS on its own causal row, and RUBATO-Split MRoPE (exports from v12)."""
+        return self.duplexio_export_version >= 12
+
     def get_text_config(self, decoder: bool | None = None, encoder: bool | None = None) -> PretrainedConfig:
         """Return Qwen's config for vLLM cache and parallelism planning."""
         return self.text_config

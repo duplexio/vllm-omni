@@ -474,7 +474,8 @@ class DuplexIOForConditionalGeneration(
         """Upload one pass's addressing (``qwen_backbone.STEP_COLUMNS``) into the shared step."""
         positions = [
             (
-                position.rope,
+                position.audio_rope,
+                position.text_rope,
                 position.write,
                 position.region,
                 row,
@@ -720,6 +721,7 @@ class DuplexIOForConditionalGeneration(
             cursor,
             audio_window_frames=self.config.audio_attention_window_frames,
             max_persistent_keys=self.vllm_config.model_config.max_model_len,
+            frame_block_causal_rubato=self.config.frame_block_causal_rubato,
         )
         start = len(inputs.positions)
         silence = self.silence_token_id
@@ -929,7 +931,7 @@ class DuplexIOForConditionalGeneration(
         del input_ids, positions, intermediate_tensors, kwargs
         assert inputs_embeds is not None
         with torch.profiler.record_function("duplexio.backbone"):
-            return self.model(positions=self.step.rope[: inputs_embeds.shape[0]], inputs_embeds=inputs_embeds)
+            return self.model(positions=self.step.rope[:, : inputs_embeds.shape[0]], inputs_embeds=inputs_embeds)
 
     def make_omni_output(self, model_output: Tensor, **kwargs: Any) -> OmniOutput:
         """Sample the three text streams and audio outside the model graph."""

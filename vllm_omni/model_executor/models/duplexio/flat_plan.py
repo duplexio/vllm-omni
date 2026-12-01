@@ -104,8 +104,9 @@ def append_frame_count(prompt_rows: int, system_tokens: int, tool_tokens: int, *
 class Cursor:
     """What a request's positions so far leave behind."""
 
-    row: int = 0  # The next row: its RoPE position.
-    live_rows: int = 0  # The audio clock: live rows so far.
+    row: int = 0  # The next causal step (and RoPE position for < v12).
+    live_rows: int = 0  # The real-time audio clock (MRoPE T for v12+).
+    text_pos: int = 0  # The async text/event clock (MRoPE H, W for v12+).
     ring_keys: int = 0  # Keys written to the audio ring.
     bos_clocks: list[int] = field(default_factory=list)  # The audio clock of each BOS frame.
     bos_keys: int = 0  # Keys written to the BOS ring, two per BOS frame.
@@ -124,6 +125,8 @@ class Position:
     value: int = 0  # Token id, cell slot, or the row of its audio input.
     stream: int = 0  # A token's stream, for its channel embedding.
     rope: int = 0
+    audio_rope: int = 0  # MRoPE T axis (== rope for < v12, real-time audio clock for v12+).
+    text_rope: int = 0  # MRoPE H, W axes (== rope for < v12, async text/event clock for v12+).
     write: int = -1  # Slot of its key within ``region``, -1 for none.
     region: Region = Region.PERSISTENT
     ranges: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
@@ -139,11 +142,19 @@ class FramePlanner:
     each ring holds ``2 * (audio_window_frames + 1)`` keys.
     """
 
-    def __init__(self, cursor: Cursor, *, audio_window_frames: int, max_persistent_keys: int) -> None:
+    def __init__(
+        self,
+        cursor: Cursor,
+        *,
+        audio_window_frames: int,
+        max_persistent_keys: int,
+        frame_block_causal_rubato: bool = False,
+    ) -> None:
         self.cursor = cursor
         self.audio_window_frames = audio_window_frames
         self.ring_slots = 2 * (audio_window_frames + 1)
         self.max_persistent_keys = max_persistent_keys
+        self.frame_block_causal_rubato = frame_block_causal_rubato
 
     def ranges(self, clock: int) -> tuple[int, int, int, int, int, int]:
         """What a position with audio clock ``clock`` sees of what is written: audio of clocks ``clock - window`` on.
@@ -184,73 +195,172 @@ class FramePlanner:
     def plan(self, frame: Frame, live_tokens: dict[int, int] | None = None) -> list[Position]:
         """Lay ``frame`` out; a live frame carries ``live_tokens``, its present tokens by stream."""
         cursor = self.cursor
+        rubato = self.frame_block_causal_rubato
         if frame.kind == FrameKind.TEXT:
             positions = []
             for stream, value in frame.entries:
                 clock = cursor.live_rows
+                a_rope = clock if rubato else cursor.row
+                t_rope = cursor.text_pos if rubato else cursor.row
                 if stream == PROMPT:
-                    position = Position(Embed.AGENT_AUDIO, value, rope=cursor.row, gdn_stream=AGENT_AUDIO_STREAM)
+                    position = Position(
+                        Embed.AGENT_AUDIO,
+                        value,
+                        rope=cursor.row,
+                        audio_rope=a_rope,
+                        text_rope=t_rope,
+                        gdn_stream=AGENT_AUDIO_STREAM,
+                    )
                 else:
-                    position = Position(Embed.TOKEN, value, stream, rope=cursor.row, gdn_stream=stream)
+                    position = Position(
+                        Embed.TOKEN,
+                        value,
+                        stream,
+                        rope=cursor.row,
+                        audio_rope=a_rope,
+                        text_rope=t_rope,
+                        gdn_stream=stream,
+                    )
                 positions.append(self.real(position, clock, Region.PERSISTENT))
                 cursor.row += 1
+                cursor.text_pos += 1
             while len(positions) < FRAME_POSITIONS:
-                positions.append(self.invisible(Position(Embed.NOOP, rope=cursor.row), cursor.live_rows))
+                a_rope = cursor.live_rows if rubato else cursor.row
+                t_rope = max(cursor.text_pos - 1, 0) if rubato else cursor.row
+                positions.append(
+                    self.invisible(
+                        Position(Embed.NOOP, rope=cursor.row, audio_rope=a_rope, text_rope=t_rope),
+                        cursor.live_rows,
+                    )
+                )
             return positions
         clock = cursor.live_rows + 1
         row = cursor.row
         if frame.kind == FrameKind.BOS:
             cursor.bos_clocks.append(clock)
+            a_rope = clock if rubato else row
+            t_rope = max(cursor.text_pos - 1, 0) if rubato else row
             positions = [
-                self.invisible(Position(Embed.NOOP, rope=row), clock),
-                self.invisible(Position(Embed.CELL, QUERY_SLOT_OFFSET + AGENT, rope=row, gdn_stream=AGENT), clock),
+                self.invisible(Position(Embed.NOOP, rope=row, audio_rope=a_rope, text_rope=t_rope), clock),
                 self.invisible(
-                    Position(Embed.CELL, QUERY_SLOT_OFFSET + TOOL_CALL, rope=row, gdn_stream=TOOL_CALL), clock
+                    Position(
+                        Embed.CELL,
+                        QUERY_SLOT_OFFSET + AGENT,
+                        rope=row,
+                        audio_rope=a_rope,
+                        text_rope=t_rope,
+                        gdn_stream=AGENT,
+                    ),
+                    clock,
+                ),
+                self.invisible(
+                    Position(
+                        Embed.CELL,
+                        QUERY_SLOT_OFFSET + TOOL_CALL,
+                        rope=row,
+                        audio_rope=a_rope,
+                        text_rope=t_rope,
+                        gdn_stream=TOOL_CALL,
+                    ),
+                    clock,
                 ),
             ]
             positions.append(
                 self.real(
-                    Position(Embed.CELL, BOS_USER_AUDIO_SLOT, rope=row, gdn_stream=USER_AUDIO_STREAM), clock, Region.BOS
-                )
-            )
-            positions.append(
-                self.real(
-                    Position(Embed.CELL, BOS_AGENT_AUDIO_SLOT, rope=row, gdn_stream=AGENT_AUDIO_STREAM),
+                    Position(
+                        Embed.CELL,
+                        BOS_USER_AUDIO_SLOT,
+                        rope=row,
+                        audio_rope=a_rope,
+                        text_rope=t_rope,
+                        gdn_stream=USER_AUDIO_STREAM,
+                    ),
                     clock,
                     Region.BOS,
                 )
             )
+            positions.append(
+                self.real(
+                    Position(
+                        Embed.CELL,
+                        BOS_AGENT_AUDIO_SLOT,
+                        rope=row,
+                        audio_rope=a_rope,
+                        text_rope=t_rope,
+                        gdn_stream=AGENT_AUDIO_STREAM,
+                    ),
+                    clock,
+                    Region.BOS,
+                )
+            )
+            if rubato:
+                frame_ranges = self.ranges(clock)
+                for pos in positions:
+                    pos.ranges = frame_ranges
+                cursor.row += 1
             return positions
         assert live_tokens is not None
+        if live_tokens:
+            cursor.text_pos += 1
+        a_rope = clock if rubato else row
+        t_rope = max(cursor.text_pos - 1, 0) if rubato else row
         positions = []
         for stream in (USER, AGENT, TOOL_CALL):
             token = live_tokens.get(stream)
             if token is not None:
                 positions.append(
                     self.real(
-                        Position(Embed.TOKEN, token, stream, rope=row, gdn_stream=stream), clock, Region.PERSISTENT
+                        Position(
+                            Embed.TOKEN,
+                            token,
+                            stream,
+                            rope=row,
+                            audio_rope=a_rope,
+                            text_rope=t_rope,
+                            gdn_stream=stream,
+                        ),
+                        clock,
+                        Region.PERSISTENT,
                     )
                 )
             elif stream == USER:
-                positions.append(self.invisible(Position(Embed.NOOP, rope=row), clock))
+                positions.append(
+                    self.invisible(Position(Embed.NOOP, rope=row, audio_rope=a_rope, text_rope=t_rope), clock)
+                )
             else:
                 positions.append(
-                    self.invisible(Position(Embed.CELL, QUERY_SLOT_OFFSET + stream, rope=row, gdn_stream=stream), clock)
+                    self.invisible(
+                        Position(
+                            Embed.CELL,
+                            QUERY_SLOT_OFFSET + stream,
+                            rope=row,
+                            audio_rope=a_rope,
+                            text_rope=t_rope,
+                            gdn_stream=stream,
+                        ),
+                        clock,
+                    )
                 )
         positions.append(
             self.real(
-                Position(Embed.USER_AUDIO, rope=row, gdn_stream=USER_AUDIO_STREAM),
+                Position(Embed.USER_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope, gdn_stream=USER_AUDIO_STREAM),
                 clock,
                 Region.RING,
             )
         )
         positions.append(
             self.real(
-                Position(Embed.AGENT_AUDIO, rope=row, gdn_stream=AGENT_AUDIO_STREAM),
+                Position(
+                    Embed.AGENT_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope, gdn_stream=AGENT_AUDIO_STREAM
+                ),
                 clock,
                 Region.RING,
             )
         )
+        if rubato:
+            frame_ranges = self.ranges(clock)
+            for pos in positions:
+                pos.ranges = frame_ranges
         cursor.row += 1
         cursor.live_rows += 1
         return positions
