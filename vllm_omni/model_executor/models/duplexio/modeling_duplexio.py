@@ -931,7 +931,7 @@ class DuplexIOForConditionalGeneration(
         del input_ids, positions, intermediate_tensors, kwargs
         assert inputs_embeds is not None
         with torch.profiler.record_function("duplexio.backbone"):
-            return self.model(positions=self.step.rope[:, : inputs_embeds.shape[0]], inputs_embeds=inputs_embeds)
+            return self.model(positions=self.step.rope[: inputs_embeds.shape[0]], inputs_embeds=inputs_embeds)
 
     def make_omni_output(self, model_output: Tensor, **kwargs: Any) -> OmniOutput:
         """Sample the three text streams and audio outside the model graph."""

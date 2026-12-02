@@ -108,6 +108,7 @@ def _text_config(value: dict[str, Any] | PretrainedConfig) -> PretrainedConfig:
     # is standard RoPE, so dropping them changes nothing.
     rope_parameters = value.rope_parameters
     if rope_parameters:
+        value.duplexio_rope_parameters = dict(rope_parameters)
         rope_parameters.pop("mrope_section", None)
         rope_parameters.pop("mrope_interleaved", None)
     return value

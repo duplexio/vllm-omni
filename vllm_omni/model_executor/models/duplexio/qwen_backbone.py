@@ -85,7 +85,7 @@ class FlatStep:
 
     def __init__(self, max_tokens: int, device: torch.device) -> None:
         self.positions = torch.zeros(max_tokens, STEP_COLUMNS, dtype=torch.int32, device=device)
-        self.rope = torch.zeros(3, max_tokens, dtype=torch.long, device=device)
+        self.rope = torch.zeros(max_tokens, 3, dtype=torch.long, device=device)
         self.requests = torch.zeros(
             max_tokens // FRAME_POSITIONS + 1, GDN_REQUEST_COLUMNS, dtype=torch.int32, device=device
         )
@@ -96,9 +96,9 @@ class FlatStep:
         """``positions`` ``(tokens, STEP_COLUMNS)`` and ``requests`` ``(requests, GDN_REQUEST_COLUMNS)`` int32."""
         tokens = positions.shape[0]
         self.positions[:tokens].copy_(positions)
-        self.rope[0, :tokens].copy_(positions[:, ROPE_AUDIO])
-        self.rope[1, :tokens].copy_(positions[:, ROPE_TEXT])
-        self.rope[2, :tokens].copy_(positions[:, ROPE_TEXT])
+        self.rope[:tokens, 0].copy_(positions[:, ROPE_AUDIO])
+        self.rope[:tokens, 1].copy_(positions[:, ROPE_TEXT])
+        self.rope[:tokens, 2].copy_(positions[:, ROPE_TEXT])
         self.requests[: requests.shape[0]].copy_(requests)
         self.num_requests = requests.shape[0]
 
@@ -380,7 +380,7 @@ class DuplexIOQwenAttention(nn.Module):
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
             max_position=config.max_position_embeddings,
-            rope_parameters=config.rope_parameters,
+            rope_parameters=getattr(config, "duplexio_rope_parameters", config.rope_parameters),
         )
 
     def forward(self, positions: Tensor, hidden_states: Tensor) -> Tensor:
@@ -551,7 +551,7 @@ class DuplexIOQwenDecoderLayer(nn.Module):
 
 @support_torch_compile(
     dynamic_arg_dims={
-        "positions": -1,
+        "positions": 0,
         "inputs_embeds": 0,
     }
 )
@@ -596,6 +596,7 @@ class DuplexIOQwenModel(nn.Module):
         positions: Tensor,
         inputs_embeds: Tensor,
     ) -> Tensor:
+        positions = positions.transpose(0, 1)
         hidden_states, residual = inputs_embeds, None
         for layer in self.layers:
             hidden_states, residual = layer(
