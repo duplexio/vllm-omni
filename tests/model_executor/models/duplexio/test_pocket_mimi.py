@@ -20,14 +20,35 @@ def test_attention_cache_is_bounded_by_its_window() -> None:
     assert state.seq_len.tolist() == [30, 30]
 
 
+@torch.inference_mode()
+def test_configure_precision_splits_bf16_encoder_and_fp32_decoder() -> None:
+    codec = PocketMimi().configure_precision().eval()
+    state = codec.new_state(1)
+    assert state.encoder_transformer.transformer.layers[0].self_attn.k.dtype == torch.bfloat16
+    assert state.decoder_transformer.transformer.layers[0].self_attn.k.dtype == torch.float32
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        latent, state = codec.encode(torch.randn(1, 1, 1920, dtype=torch.float32), state)
+        waveform, state = codec.decode(latent, state)
+    assert latent.dtype == torch.bfloat16
+    assert waveform.dtype == torch.float32
+    assert state.encoder_transformer.transformer.layers[0].self_attn.k.dtype == torch.bfloat16
+    assert state.decoder_transformer.transformer.layers[0].self_attn.k.dtype == torch.float32
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA codec")
 @pytest.mark.parametrize("operation", ["encode", "decode"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
 @torch.inference_mode()
 @torch.backends.cudnn.flags(allow_tf32=False)
-def test_request_batching_preserves_different_ages_and_forks(operation, dtype):
+def test_request_batching_preserves_different_ages_and_forks(operation, dtype, use_cuda_graph):
+    if use_cuda_graph and operation == "encode":
+        pytest.skip("only steady-state decode captures CUDA graphs")
     torch.manual_seed(82)
-    codec = PocketMimi().to(device="cuda", dtype=dtype).eval()
+    codec = PocketMimi(use_cuda_graph=use_cuda_graph, max_rows=4).to(device="cuda", dtype=dtype).eval()
+    if use_cuda_graph:
+        codec.capture_graphs()
+        assert set(codec.decode_graphs) == {1, 2, 4}
     forward = getattr(codec, operation)
     batch_forward = getattr(codec, operation + "_batch")
     channels, samples = (1, 1920) if operation == "encode" else (32, 1)

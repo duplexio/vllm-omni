@@ -23,3 +23,18 @@ class AudioInputAdapter(nn.Module):
         # BF16 batches on one compiled graph.
         gate, value = self.gate_up_proj(audio_features.to(self.gate_up_proj.weight.dtype)).chunk(2, dim=-1)
         return self.output_proj(F.silu(gate) * value)
+
+
+class SwiGLUNormProjection(nn.Module):
+    """Two-layer SwiGLU MLP + RMSNorm projecting user-audio hidden state into the vocabulary head."""
+
+    def __init__(self, dim: int, hidden_dim: int | None = None) -> None:
+        super().__init__()
+        width = hidden_dim or dim
+        self.gate_up_proj = nn.Linear(dim, 2 * width, bias=False)
+        self.output_proj = nn.Linear(width, dim, bias=False)
+        self.norm = nn.RMSNorm(dim)
+
+    def forward(self, hidden: Tensor) -> Tensor:
+        gate, value = self.gate_up_proj(hidden).chunk(2, dim=-1)
+        return self.norm(self.output_proj(F.silu(gate) * value))

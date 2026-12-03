@@ -279,7 +279,8 @@ def streaming_resample_chunk(
         )
     pending = 0 if tail is None else lookahead
     buffer = chunk if tail is None else torch.cat((tail, chunk), dim=-1)
-    resampled = resampler(buffer)
+    with torch.autocast(buffer.device.type, enabled=False):
+        resampled = resampler(buffer.float())
     skip = (buffer.shape[-1] - chunk.shape[-1] - pending) * new_stride // orig_stride
     emit = (chunk.shape[-1] + pending - lookahead) * new_stride // orig_stride
     return resampled[..., skip : skip + emit], buffer[..., -(context + lookahead) :]

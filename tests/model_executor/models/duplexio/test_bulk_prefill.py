@@ -68,6 +68,10 @@ class CountingCodec(nn.Module):
         super().__init__()
         self.waveforms = []
 
+    def new_state(self, batch_size: int) -> int:
+        del batch_size
+        return 0
+
     def encode_batch(self, waveforms, positions):
         latents = []
         for waveform, position in zip(waveforms, positions, strict=True):
@@ -93,7 +97,11 @@ def model_fixture() -> DuplexIOForConditionalGeneration:
     model.full_cudagraph_enabled = False
     model.step_inputs = None
     # Audio keys see a two-frame window here, so eviction shows up in the test.
-    model.config = SimpleNamespace(audio_attention_window_frames=2, flowmap_config={"sampling_temperature": 1.0})
+    model.config = SimpleNamespace(
+        audio_attention_window_frames=2,
+        flowmap_config={"sampling_temperature": 1.0},
+        frame_block_causal_rubato=False,
+    )
     model.text_config = SimpleNamespace(max_position_embeddings=262144, vocab_size=32)
     model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float32, max_model_len=4096))
     model.audio_representation = ContinuousAudioRepresentation(LATENT_DIM)
@@ -211,12 +219,20 @@ def test_the_opening_lays_out_prompt_and_system_rows_then_the_bos_frame_deciding
     torch.testing.assert_close(embeddings[6], model.flat_cell_emb[QUERY_SLOT_OFFSET + AGENT])
     state = update["duplexio_working_state"]
     assert state.cursor == Cursor(
-        row=5, live_rows=0, ring_keys=0, bos_clocks=[1], bos_keys=2, persistent_keys=5, gdn_fresh=False
+        row=5,
+        live_rows=0,
+        audio_pos=2,
+        text_pos=3,
+        ring_keys=0,
+        bos_clocks=[1],
+        bos_keys=2,
+        persistent_keys=5,
+        gdn_fresh=False,
     )
-    # The user encoder heard silence under the voice prompt; no user audio was consumed.
-    assert state.user_asr.next_mel_frame == 2
+    # Voice prompt resets input_mimi on completion and leaves user_asr untouched for live row 0.
+    assert state.user_asr.next_mel_frame == 0
     assert state.history_open
-    assert state.input_mimi == 2
+    assert state.input_mimi == 0
     torch.testing.assert_close(model.audio_codec.waveforms[0], torch.ones(2 * 1920))
 
 
@@ -281,23 +297,23 @@ def test_live_frame_embeds_its_tokens_queries_and_audio() -> None:
 
 
 @torch.inference_mode()
-def test_given_frames_replay_history_through_the_voice_prompt_codec_stream() -> None:
+def test_given_frames_replay_history_from_fresh_post_prompt_codec_state() -> None:
     model = model_fixture()
     first, second = torch.randn(1920), torch.randn(1920)
     _, update, replay = preprocess(model, given_info(opened(model), first, user_token_id=9, agent_token_id=12))
     assert replay["text_ids"].tolist() == [[2, 9, 12, 2]]
-    # The codec hears the voice prompt, then the given agent frame, as one stream.
-    torch.testing.assert_close(replay["agent_audio"], latent(3))
+    # Live frames start a fresh codec segment after the voice prompt, then continue across live frames.
+    torch.testing.assert_close(replay["agent_audio"], latent(1))
     torch.testing.assert_close(model.audio_codec.waveforms[1], first)
     state = update["duplexio_working_state"]
-    assert state.input_mimi == 3
+    assert state.input_mimi == 1
     assert state.cursor.persistent_keys == 7  # Two prompt keys, three system tokens, the given user and agent text.
     # A sampled prediction is waiting; the next given frame replaces it.
     state.text_input_ids = (2, 5, 6, 2)
     state.agent_latent = latent(7)[0]
     _, update, replay = preprocess(model, given_info(state, second, agent_token_id=13))
     assert replay["text_ids"].tolist() == [[2, 2, 13, 2]]
-    torch.testing.assert_close(replay["agent_audio"], latent(4))
+    torch.testing.assert_close(replay["agent_audio"], latent(2))
     torch.testing.assert_close(model.audio_codec.waveforms[2], second)
     assert update["duplexio_working_state"].cursor.live_rows == 2
 

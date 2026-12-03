@@ -175,27 +175,31 @@ def test_v12_planned_ranges_and_rubato_clocks(window: int) -> None:
             seen.add(index)
         assert seen == expected, (index, sorted(seen ^ expected))
 
-    # Check causal rows (BOS takes its own row 3 before live row 4) and decoupled RUBATO clocks.
+    # Check causal rows (BOS takes its own row 3 before live row 4) and Option B MRoPE clocks:
+    # (delta T, delta H/W) = (has_audio, has_text).
     # Frame 0 (TEXT: prompt0, prompt1, sys5, noop, noop): rows [0, 1, 2, 3, 3]
-    # Frame 1 (BOS): row 3, audio_rope=1, text_rope=2 (paused)
-    # Frame 2 (LIVE silent): row 4, audio_rope=1, text_rope=2 (paused)
-    # Frame 3 (LIVE with tokens): row 5, audio_rope=2, text_rope=3
-    # Frame 4 (LIVE silent): row 6, audio_rope=3, text_rope=3 (paused)
-    # Frame 5 (TEXT tool burst: sys21, sys22, ...): rows [7, 8, ...], audio_rope=3 (paused!), text_rope=[4, 5, ...]
-    # Frame 6 (BOS): row 9, audio_rope=4, text_rope=5 (paused)
-    # Frame 7 (LIVE with token): row 10, audio_rope=4, text_rope=6
+    # Frame 1 (BOS): row 3, audio_rope=3, text_rope=1 (paused)
+    # Frame 2 (LIVE silent): row 4, audio_rope=3, text_rope=1 (paused)
+    # Frame 3 (LIVE with tokens): row 5, audio_rope=4, text_rope=2
+    # Frame 4 (LIVE silent): row 6, audio_rope=5, text_rope=2 (paused)
+    # Frame 5 (TEXT tool burst: sys21, sys22, ...): rows [7, 8, ...], audio_rope=5 (paused!), text_rope=[3, 4, ...]
+    # Frame 6 (BOS): row 9, audio_rope=6, text_rope=4 (paused)
+    # Frame 7 (LIVE with token): row 10, audio_rope=6, text_rope=5
     assert [p.rope for p in positions[:15]] == [0, 1, 2, 3, 3] + [3] * 5 + [4] * 5
-    assert [(p.audio_rope, p.text_rope) for p in positions[:3]] == [(0, 0), (0, 1), (0, 2)]
-    assert (positions[5].audio_rope, positions[5].text_rope) == (1, 2)  # BOS
-    assert (positions[10].audio_rope, positions[10].text_rope) == (1, 2)  # live silent
-    assert (positions[15].audio_rope, positions[15].text_rope) == (2, 3)  # live with tokens
-    assert (positions[20].audio_rope, positions[20].text_rope) == (3, 3)  # live silent
-    assert [(positions[25].audio_rope, positions[25].text_rope), (positions[26].audio_rope, positions[26].text_rope)] == [
-        (3, 4),
-        (3, 5),
-    ]  # tool burst: audio paused at 3!
-    assert (positions[30].audio_rope, positions[30].text_rope) == (4, 5)  # BOS after tool burst
-    assert (positions[35].audio_rope, positions[35].text_rope) == (4, 6)  # resumed live: audio=4 (equidistant!)
+    assert [(p.audio_rope, p.text_rope) for p in positions[:3]] == [(1, 0), (2, 0), (2, 1)]
+    assert (positions[5].audio_rope, positions[5].text_rope) == (3, 1)  # BOS
+    assert (positions[10].audio_rope, positions[10].text_rope) == (3, 1)  # live silent
+    assert (positions[15].audio_rope, positions[15].text_rope) == (4, 2)  # live with tokens
+    assert (positions[20].audio_rope, positions[20].text_rope) == (5, 2)  # live silent
+    assert [
+        (positions[25].audio_rope, positions[25].text_rope),
+        (positions[26].audio_rope, positions[26].text_rope),
+    ] == [
+        (5, 3),
+        (5, 4),
+    ]  # tool burst: audio paused at 5!
+    assert (positions[30].audio_rope, positions[30].text_rope) == (6, 4)  # BOS after tool burst
+    assert (positions[35].audio_rope, positions[35].text_rope) == (6, 5)  # resumed live: audio=6 (equidistant!)
 
 
 def test_frames_step_their_streams() -> None:

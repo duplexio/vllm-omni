@@ -10,12 +10,24 @@ import math
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
 LATENT_DIM = 32  # Channels of the continuous latent between encoder and decoder.
+FRAME_SAMPLES = 1_920  # 24 kHz samples per 80 ms frame.
+GRAPH_BATCH_SIZES = (1, 2, 4, 8, 12, 16, 20, 24, 28, 32)
+
+
+def graph_batch_size(rows: int) -> int:
+    return next((size for size in GRAPH_BATCH_SIZES if size >= rows), ((rows + 3) // 4) * 4)
+
+
+def graph_batch_sizes(max_rows: int) -> tuple[int, ...]:
+    """The sizes that batches of at most ``max_rows`` replay."""
+    return tuple(sorted({graph_batch_size(rows) for rows in range(1, max_rows + 1)}))
 
 
 @dataclass
@@ -333,8 +345,8 @@ class StreamingMultiheadAttention(nn.Module):
         q, k, v = self.in_proj(x).view(b, t, 3, self.num_heads, self.dim_per_head).unbind(dim=2)
         positions = state.seq_len[:, None] + torch.arange(t, device=x.device)
         q, k = apply_rope(q, k, positions)
-        k_cache = torch.cat([state.k, k], dim=1)
-        v_cache = torch.cat([state.v, v], dim=1)
+        k_cache = torch.cat([state.k, k], dim=1) if state.k.shape[1] else k
+        v_cache = torch.cat([state.v, v], dim=1) if state.v.shape[1] else v
         pos_q = torch.arange(t, device=x.device)
         pos_k = torch.arange(k_cache.shape[1], device=x.device) - state.k.shape[1]
         delta = pos_q[:, None] - pos_k[None, :]
@@ -466,16 +478,6 @@ class DummyQuantizer(nn.Module):
         return self.output_proj(x)
 
 
-@dataclass
-class ContinuousMimiState:
-    encoder: SEANetState
-    decoder: SEANetState
-    downsample: Conv1dState
-    upsample: ConvTranspose1dState
-    encoder_transformer: ProjectedTransformerState
-    decoder_transformer: ProjectedTransformerState
-
-
 def map_mimi_tensors(function: Callable[..., Tensor], *states):
     """Map the codec's explicit state tree when stacking/splitting requests."""
     first = states[0]
@@ -484,6 +486,8 @@ def map_mimi_tensors(function: Callable[..., Tensor], *states):
         return None
     if isinstance(first, Tensor):
         return function(*states)
+    if isinstance(first, tuple):
+        return tuple(map_mimi_tensors(function, *(state[i] for state in states)) for i in range(len(first)))
     if isinstance(first, Conv1dState):
         assert all(state.first == first.first for state in states)
         return Conv1dState(map_mimi_tensors(function, *(state.previous for state in states)), first.first)
@@ -528,6 +532,218 @@ def map_mimi_tensors(function: Callable[..., Tensor], *states):
     )
 
 
+DecoderTree = tuple[ConvTranspose1dState, ProjectedTransformerState, SEANetState]
+
+
+def decoder_state_tensors(tree: DecoderTree) -> tuple[list[Tensor], list[Tensor]]:
+    """Initialized floating-point and ``seq_len`` tensors of a decoder state, in tree order."""
+    floats: list[Tensor] = []
+    seq_lens: list[Tensor] = []
+    map_mimi_tensors(lambda t: (floats if t.is_floating_point() else seq_lens).append(t) or t, tree)
+    return floats, seq_lens
+
+
+class DecoderCacheLayout:
+    """Where each steady-state decoder cache sits within flat ``[batch, elements]`` buffers."""
+
+    def __init__(self, tree: DecoderTree) -> None:
+        floats, seq_lens = decoder_state_tensors(tree)
+        if len({tensor.dtype for tensor in floats}) != 1:
+            raise ValueError("Packed PocketMimi decoder caches need one floating-point dtype")
+        self.dtype = floats[0].dtype
+        self.shapes = [tensor.shape[1:] for tensor in floats]
+        self.sizes = [tensor[0].numel() for tensor in floats]
+        self.num_seq_lens = len(seq_lens)
+        self.cached_frames = tree[1].transformer.layers[0].self_attn.k.shape[1]
+        # Keep only the state tree's structure and dtype tags, not the template's storage.
+        self.template: DecoderTree = map_mimi_tensors(lambda t: t.new_empty(0), tree)
+        self.key = (self.dtype, tuple(self.shapes), self.num_seq_lens)
+
+    @staticmethod
+    def pack(floats: list[Tensor], seq_lens: list[Tensor]) -> tuple[Tensor, Tensor]:
+        return (
+            torch.cat([tensor.reshape(tensor.shape[0], -1) for tensor in floats], dim=1),
+            torch.stack(seq_lens, dim=1),
+        )
+
+    def unpack(self, flat_floats: Tensor, flat_seq_lens: Tensor) -> DecoderTree:
+        pieces = iter(
+            piece.view(-1, *shape)
+            for piece, shape in zip(flat_floats.split(self.sizes, dim=1), self.shapes, strict=True)
+        )
+        seqs = iter(flat_seq_lens.unbind(1))
+        return map_mimi_tensors(lambda t: next(pieces) if t.is_floating_point() else next(seqs), self.template)
+
+    def copy_rows(self, states: list[ContinuousMimiState], dst_floats: Tensor, dst_seq_lens: Tensor) -> None:
+        """Write each state's decoder caches into ``dst_floats`` and ``dst_seq_lens``."""
+        runs: list[tuple[int, PackedDecoderBatch | None, int, int]] = []
+        for row, state in enumerate(states):
+            packed = state._packed_decoder
+            if packed is not None and packed[0].layout.key == self.key:
+                batch, index = packed
+                if runs and runs[-1][1] is batch and runs[-1][2] + runs[-1][3] == index:
+                    start, _, first, length = runs[-1]
+                    runs[-1] = (start, batch, first, length + 1)
+                else:
+                    runs.append((row, batch, index, 1))
+            else:
+                runs.append((row, None, row, 1))
+        targets: list[Tensor] = []
+        values: list[Tensor] = []
+        dst_views: tuple[Tensor, ...] | None = None
+        for start, batch, first, length in runs:
+            if batch is not None:
+                targets.append(dst_floats[start : start + length])
+                values.append(batch.floats[first : first + length])
+                targets.append(dst_seq_lens[start : start + length])
+                values.append(batch.seq_lens[first : first + length])
+                continue
+            if dst_views is None:
+                dst_views = dst_floats.split(self.sizes, dim=1)
+            state = states[start]
+            floats, seq_lens = decoder_state_tensors((state.upsample, state.decoder_transformer, state.decoder))
+            targets.extend(view[start : start + 1] for view in dst_views)
+            values.extend(tensor.reshape(1, -1) for tensor in floats)
+            for idx, seq_len in enumerate(seq_lens):
+                targets.append(dst_seq_lens[start : start + 1, idx])
+                values.append(seq_len)
+        torch._foreach_copy_(targets, values)
+
+
+@dataclass(frozen=True)
+class PackedDecoderBatch:
+    """Immutable output of one steady-state decode graph replay."""
+
+    layout: DecoderCacheLayout
+    floats: Tensor
+    seq_lens: Tensor
+
+    def slice_row(self, row: int) -> DecoderTree:
+        return self.layout.unpack(self.floats[row : row + 1], self.seq_lens[row : row + 1])
+
+
+class ContinuousMimiState:
+    """Explicit encoder and decoder stream state, with lazy packed-batch decoder views."""
+
+    def __init__(
+        self,
+        encoder: SEANetState,
+        decoder: SEANetState | None,
+        downsample: Conv1dState,
+        upsample: ConvTranspose1dState | None,
+        encoder_transformer: ProjectedTransformerState,
+        decoder_transformer: ProjectedTransformerState | None,
+        *,
+        packed_decoder: tuple[PackedDecoderBatch, int] | None = None,
+    ) -> None:
+        self.encoder = encoder
+        self._decoder = decoder
+        self.downsample = downsample
+        self._upsample = upsample
+        self.encoder_transformer = encoder_transformer
+        self._decoder_transformer = decoder_transformer
+        self._packed_decoder = packed_decoder
+
+    def materialize_decoder(self) -> None:
+        if self._packed_decoder is None:
+            return
+        batch, row = self._packed_decoder
+        self._upsample, self._decoder_transformer, self._decoder = batch.slice_row(row)
+        self._packed_decoder = None
+
+    @property
+    def decoder(self) -> SEANetState:
+        self.materialize_decoder()
+        assert self._decoder is not None
+        return self._decoder
+
+    @property
+    def upsample(self) -> ConvTranspose1dState:
+        self.materialize_decoder()
+        assert self._upsample is not None
+        return self._upsample
+
+    @property
+    def decoder_transformer(self) -> ProjectedTransformerState:
+        self.materialize_decoder()
+        assert self._decoder_transformer is not None
+        return self._decoder_transformer
+
+    @property
+    def decoder_cached_frames(self) -> int:
+        if self._packed_decoder is not None:
+            return self._packed_decoder[0].layout.cached_frames
+        assert self._decoder_transformer is not None
+        return self._decoder_transformer.transformer.layers[0].self_attn.k.shape[1]
+
+    def with_packed_decoder(self, batch: PackedDecoderBatch, row: int) -> ContinuousMimiState:
+        return ContinuousMimiState(
+            encoder=self.encoder,
+            decoder=None,
+            downsample=self.downsample,
+            upsample=None,
+            encoder_transformer=self.encoder_transformer,
+            decoder_transformer=None,
+            packed_decoder=(batch, row),
+        )
+
+
+class PocketMimiDecodeGraph:
+    """Replay one steady-state decode batch without retaining request-owned state."""
+
+    def __init__(
+        self,
+        decode_core: Callable[
+            [Tensor, ConvTranspose1dState, ProjectedTransformerState, SEANetState],
+            tuple[Tensor, ConvTranspose1dState, ProjectedTransformerState, SEANetState],
+        ],
+        latents: Tensor,
+        tree: DecoderTree,
+        pool: tuple[int, int] | None = None,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        self.latents = latents.clone()
+        self.layout = DecoderCacheLayout(tree)
+        floats, seq_lens = decoder_state_tensors(tree)
+        self.floats, self.seq_lens = self.layout.pack(floats, seq_lens)
+
+        def run() -> tuple[Tensor, Tensor]:
+            upsample, decoder_transformer, decoder = self.layout.unpack(self.floats, self.seq_lens)
+            waveform, out_upsample, out_transformer, out_decoder = decode_core(
+                self.latents, upsample, decoder_transformer, decoder
+            )
+            out_floats, out_seq_lens = decoder_state_tensors((out_upsample, out_transformer, out_decoder))
+            return DecoderCacheLayout.pack([waveform, *out_floats], out_seq_lens)
+
+        self.stream = stream or torch.cuda.Stream(device=latents.device)
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            for _ in range(3):
+                run()
+        torch.cuda.current_stream().wait_stream(self.stream)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, pool=pool, stream=self.stream):
+            self.output_floats, self.output_seq_lens = run()
+        self.waveform_samples = FRAME_SAMPLES
+
+    def __call__(
+        self,
+        latents: Tensor,
+        states: list[ContinuousMimiState],
+    ) -> tuple[Tensor, PackedDecoderBatch]:
+        rows = latents.shape[0]
+        self.latents[:rows].copy_(latents.to(dtype=self.latents.dtype))
+        self.layout.copy_rows(states, self.floats, self.seq_lens)
+        self.graph.replay()
+        packed_floats = self.output_floats[:rows].clone()
+        packed_seq_lens = self.output_seq_lens[:rows].clone()
+        waveforms = packed_floats[:, : self.waveform_samples].view(rows, 1, self.waveform_samples)
+        return (
+            waveforms,
+            PackedDecoderBatch(self.layout, packed_floats[:, self.waveform_samples :], packed_seq_lens),
+        )
+
+
 class PocketMimi(nn.Module):
     """The checkpoint's 32-dimensional, 24 kHz continuous codec.
 
@@ -535,8 +751,16 @@ class PocketMimi(nn.Module):
     speculative appends cannot mutate the accepted conversation history.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        use_cuda_graph: bool = False,
+        max_rows: int = GRAPH_BATCH_SIZES[-1],
+    ) -> None:
         super().__init__()
+        self.use_cuda_graph = use_cuda_graph
+        self.graph_batch_sizes = graph_batch_sizes(max_rows)
+        self.decode_graphs: dict[int, PocketMimiDecodeGraph] = {}
         self.encoder = SEANetEncoder()
         self.encoder_transformer = ProjectedTransformer()
         self.downsample = ConvDownsample1d()
@@ -545,16 +769,27 @@ class PocketMimi(nn.Module):
         self.decoder_transformer = ProjectedTransformer()
         self.decoder = SEANetDecoder()
 
+    def configure_precision(self) -> PocketMimi:
+        """Run the encoder half in BF16 (matching training) and the waveform decoder half in FP32."""
+        self.encoder.to(dtype=torch.bfloat16)
+        self.encoder_transformer.to(dtype=torch.bfloat16)
+        self.downsample.to(dtype=torch.bfloat16)
+        self.quantizer.to(dtype=torch.float32)
+        self.upsample.to(dtype=torch.float32)
+        self.decoder_transformer.to(dtype=torch.float32)
+        self.decoder.to(dtype=torch.float32)
+        return self
+
     def new_state(self, batch_size: int) -> ContinuousMimiState:
-        parameter = self.quantizer.output_proj.weight
-        empty = parameter.new_empty(batch_size, 512, 0)
+        enc_param = next(self.encoder.parameters())
+        dec_param = self.quantizer.output_proj.weight
         return ContinuousMimiState(
             encoder=self.encoder.get_initial_state(),
             decoder=self.decoder.get_initial_state(),
             downsample=self.downsample.get_initial_state(),
             upsample=self.upsample.get_initial_state(),
-            encoder_transformer=self.encoder_transformer.get_initial_state(empty),
-            decoder_transformer=self.decoder_transformer.get_initial_state(empty),
+            encoder_transformer=self.encoder_transformer.get_initial_state(enc_param.new_empty(batch_size, 512, 0)),
+            decoder_transformer=self.decoder_transformer.get_initial_state(dec_param.new_empty(batch_size, 512, 0)),
         )
 
     def encode_batch(
@@ -571,7 +806,54 @@ class PocketMimi(nn.Module):
         states: list[ContinuousMimiState],
     ) -> tuple[list[Tensor], list[ContinuousMimiState]]:
         """Decode independent requests together, retaining per-request positions."""
-        return self.run_batch(self.decode, latents, states)
+        steady_window = self.decoder_transformer.transformer.layers[0].self_attn.context - 1
+        groups = defaultdict(list)
+        for index, (value, state) in enumerate(zip(latents, states, strict=True)):
+            groups[(value.shape, state.decoder_cached_frames)].append(index)
+        outputs: dict[int, Tensor] = {}
+        updated: dict[int, ContinuousMimiState] = {}
+        dtype = self.quantizer.output_proj.weight.dtype
+        for (shape, cached_frames), indices in groups.items():
+            steady = (
+                self.use_cuda_graph
+                and latents[0].is_cuda
+                and shape == (1, LATENT_DIM, 1)
+                and cached_frames == steady_window
+            )
+            if steady:
+                batch_latents = torch.cat([latents[index] for index in indices]).to(dtype=dtype)
+                previous = [states[index] for index in indices]
+                batch_size = graph_batch_size(len(indices))
+                if batch_size not in self.decode_graphs:
+                    first = next(iter(self.decode_graphs.values()), None)
+                    padding = batch_size - len(indices)
+                    padded_states = previous + previous[-1:] * padding
+                    template: DecoderTree = map_mimi_tensors(
+                        lambda *vals: torch.cat(vals),
+                        *((s.upsample, s.decoder_transformer, s.decoder) for s in padded_states),
+                    )
+                    self.decode_graphs[batch_size] = PocketMimiDecodeGraph(
+                        partial(steady_decode, self),
+                        torch.cat([batch_latents, batch_latents[-1:].expand(padding, -1, -1)]),
+                        template,
+                        first and first.graph.pool(),
+                        first and first.stream,
+                    )
+                with torch.profiler.record_function("duplexio.mimi_decode_graph"):
+                    waveforms, batch_cache = self.decode_graphs[batch_size](batch_latents, previous)
+                for row, index in enumerate(indices):
+                    outputs[index] = waveforms[row : row + 1]
+                    updated[index] = states[index].with_packed_decoder(batch_cache, row)
+            else:
+                with torch.profiler.record_function("duplexio.mimi_cache_pack"):
+                    state = map_mimi_tensors(lambda *values: torch.cat(values), *(states[index] for index in indices))
+                with torch.profiler.record_function("duplexio.mimi_compute"):
+                    batch, state = self.decode(torch.cat([latents[index] for index in indices]), state)
+                with torch.profiler.record_function("duplexio.mimi_cache_split"):
+                    for row, index in enumerate(indices):
+                        outputs[index] = batch[row : row + 1]
+                        updated[index] = map_mimi_tensors(lambda value: value[row : row + 1], state)
+        return [outputs[index] for index in range(len(latents))], [updated[index] for index in range(len(latents))]
 
     def run_batch(
         self,
@@ -584,7 +866,7 @@ class PocketMimi(nn.Module):
             key = (
                 value.shape,
                 state.encoder_transformer.transformer.layers[0].self_attn.k.shape[1],
-                state.decoder_transformer.transformer.layers[0].self_attn.k.shape[1],
+                state.decoder_cached_frames,
             )
             groups[key].append(index)
         outputs = {}
@@ -606,20 +888,38 @@ class PocketMimi(nn.Module):
         state: ContinuousMimiState,
     ) -> tuple[Tensor, ContinuousMimiState]:
         """Consume (batch, 1, frames * 1920); return (batch, 32, frames)."""
-        hidden, encoder = self.encoder.step(waveform, state.encoder)
-        (hidden,), transformer = self.encoder_transformer.step(
-            hidden,
-            state.encoder_transformer,
-        )
-        latent, downsample = self.downsample.step(hidden, state.downsample)
+        dtype = next(self.encoder.parameters()).dtype
+        with torch.autocast(waveform.device.type, enabled=False):
+            hidden, encoder = self.encoder.step(waveform.to(dtype=dtype), state.encoder)
+            (hidden,), transformer = self.encoder_transformer.step(
+                hidden,
+                state.encoder_transformer,
+            )
+            latent, downsample = self.downsample.step(hidden, state.downsample)
         return latent, ContinuousMimiState(
             encoder=encoder,
-            decoder=state.decoder,
+            decoder=state._decoder,
             downsample=downsample,
-            upsample=state.upsample,
+            upsample=state._upsample,
             encoder_transformer=transformer,
-            decoder_transformer=state.decoder_transformer,
+            decoder_transformer=state._decoder_transformer,
+            packed_decoder=state._packed_decoder,
         )
+
+    def _decode_core(
+        self,
+        latent: Tensor,
+        upsample: ConvTranspose1dState,
+        decoder_transformer: ProjectedTransformerState,
+        decoder: SEANetState,
+    ) -> tuple[Tensor, ConvTranspose1dState, ProjectedTransformerState, SEANetState]:
+        dtype = self.quantizer.output_proj.weight.dtype
+        with torch.autocast(latent.device.type, enabled=False):
+            hidden = self.quantizer(latent.to(dtype=dtype))
+            hidden, upsample = self.upsample.step(hidden, upsample)
+            (hidden,), transformer = self.decoder_transformer.step(hidden, decoder_transformer)
+            waveform, decoder = self.decoder.step(hidden, decoder)
+        return waveform, upsample, transformer, decoder
 
     def decode(
         self,
@@ -627,13 +927,9 @@ class PocketMimi(nn.Module):
         state: ContinuousMimiState,
     ) -> tuple[Tensor, ContinuousMimiState]:
         """Consume (batch, 32, frames); return (batch, 1, frames * 1920)."""
-        hidden = self.quantizer(latent)
-        hidden, upsample = self.upsample.step(hidden, state.upsample)
-        (hidden,), transformer = self.decoder_transformer.step(
-            hidden,
-            state.decoder_transformer,
+        waveform, upsample, transformer, decoder = self._decode_core(
+            latent, state.upsample, state.decoder_transformer, state.decoder
         )
-        waveform, decoder = self.decoder.step(hidden, state.decoder)
         return waveform, ContinuousMimiState(
             encoder=state.encoder,
             decoder=decoder,
@@ -642,3 +938,28 @@ class PocketMimi(nn.Module):
             encoder_transformer=state.encoder_transformer,
             decoder_transformer=transformer,
         )
+
+    @torch.inference_mode()
+    def capture_graphs(self) -> None:
+        """Compile and capture every steady decode batch size before serving starts."""
+        if not self.use_cuda_graph or self.decode_graphs:
+            return
+        param = self.quantizer.output_proj.weight
+        if not param.is_cuda:
+            return
+        streams = self.graph_batch_sizes[-1]
+        steady_window = self.decoder_transformer.transformer.layers[0].self_attn.context - 1
+        states = [self.new_state(1) for _ in range(streams)]
+        silent = [param.new_zeros(1, LATENT_DIM, 1) for _ in range(streams)]
+        self.use_cuda_graph = False
+        try:
+            while states[0].decoder_cached_frames < steady_window:
+                _, states = self.decode_batch(silent, states)
+        finally:
+            self.use_cuda_graph = True
+        for size in self.graph_batch_sizes:
+            _, states[:size] = self.decode_batch(silent[:size], states[:size])
+        assert set(self.decode_graphs) == set(self.graph_batch_sizes)
+
+
+steady_decode = torch.compile(PocketMimi._decode_core, fullgraph=True)

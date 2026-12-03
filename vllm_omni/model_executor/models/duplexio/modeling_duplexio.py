@@ -37,6 +37,7 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
 from vllm_omni.model_executor.models.duplexio.audio_adapters import (
     AudioInputAdapter,
+    SwiGLUNormProjection,
 )
 from vllm_omni.model_executor.models.duplexio.audio_representation import ContinuousAudioRepresentation
 from vllm_omni.model_executor.models.duplexio.configuration_duplexio import (
@@ -373,8 +374,11 @@ class DuplexIOForConditionalGeneration(
         self.user_audio_resampler = Resample(SAMPLE_RATE, ASR_SAMPLE_RATE, dtype=torch.float32).to(
             device=self.channel_emb.device,
         )
-        # FP32 like Pocket TTS and Mimi; encoding follows training's bf16 autocast.
-        self.audio_codec = PocketMimi().float()
+        # Encoder in BF16 (matching training's PocketMimiCodec); waveform decoder in FP32.
+        self.audio_codec = PocketMimi(
+            use_cuda_graph=self.full_cudagraph_enabled,
+            max_rows=vllm_config.scheduler_config.max_num_seqs,
+        ).configure_precision()
         self.audio_representation = ContinuousAudioRepresentation(LATENT_DIM)
         self.audio_sampler = FlowMap(
             LATENT_DIM,
@@ -394,7 +398,11 @@ class DuplexIOForConditionalGeneration(
             hidden_size,
         )
         # Decisions read single positions: the user's at U, the agent's and tool's at A.
-        self.user_token_projection = nn.Linear(hidden_size, hidden_size)
+        self.user_token_projection: nn.Module = (
+            SwiGLUNormProjection(hidden_size)
+            if config.user_token_projection_type == "swiglu_mlp"
+            else nn.Linear(hidden_size, hidden_size)
+        )
         self.user_emit_head = nn.Linear(hidden_size, 1)
         self.agent_emit_head = nn.Linear(hidden_size, 1)
         self.tool_call_emit_head = nn.Linear(hidden_size, 1)
@@ -580,9 +588,6 @@ class DuplexIOForConditionalGeneration(
         # The user encoder reads only this step's audio and its own caches, so on
         # CUDA it runs on a side stream, overlapping the previous step's backbone.
         cuda = device.type == "cuda"
-        if cuda and any(item.prompt_count for item in prepared):
-            # Voice prompts were uploaded on the main stream.
-            self.user_audio_stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(self.user_audio_stream) if cuda else contextlib.nullcontext():
             if live:
                 # One upload for the step. A blocking one waits for every queued
@@ -594,26 +599,11 @@ class DuplexIOForConditionalGeneration(
                 uploaded = pcm.to(device, non_blocking=True).split(sizes)
                 live = dict(zip(live, uploaded[: len(live)], strict=True))
                 given = dict(zip(given, uploaded[len(live) :], strict=True))
-            acoustic = []
-            user_waveforms = []
-            prompt_waveforms: dict[int, Tensor] = {}
-            for index, item in enumerate(prepared):
-                # The user encoder hears, in stream order, silence for the
-                # slice's voice-prompt rows (as training does), then the client.
-                waveforms = []
-                if item.prompt_count:
-                    start = item.prompt_start * FRAME_SIZE
-                    prompt_waveform = item.state.voice_prompt[start : start + item.prompt_count * FRAME_SIZE]
-                    prompt_waveforms[index] = prompt_waveform
-                    waveforms.append(torch.zeros_like(prompt_waveform))
-                if index in live:
-                    waveforms.append(live[index])
-                if waveforms:
-                    acoustic.append(index)
-                    user_waveforms.append(waveforms[0] if len(waveforms) == 1 else torch.cat(waveforms))
+            # Pinned voice prompts carry agent reference audio only; user_asr starts fresh on live frames.
+            acoustic = sorted(live)
             user_features = (
                 self.encode_user_audio_batch(
-                    user_waveforms,
+                    [live[index] for index in acoustic],
                     [prepared[index].state for index in acoustic],
                 )
                 if acoustic
@@ -626,29 +616,35 @@ class DuplexIOForConditionalGeneration(
                 features.record_stream(main)
         for index, features in zip(acoustic, user_features, strict=True):
             item = prepared[index]
-            if item.live_frame is not None:
-                # The live frame's row follows the prompt rows; a shortfall is silence.
-                item.user_feature = (
-                    features[item.prompt_count]
-                    if features.shape[0] > item.prompt_count
-                    else features.new_zeros(self.user_asr.output_dim)
-                )
-        # The agent codec hears, in stream order, the slice's voice-prompt rows and
-        # then a given live frame.
-        heard = sorted({*prompt_waveforms, *given})
-        if heard:
-            waveforms = [
-                torch.cat(
-                    [waveform for waveform in (prompt_waveforms.get(index), given.get(index)) if waveform is not None]
-                )
-                for index in heard
-            ]
-            codes = self.encode_agent_audio_batch(waveforms, [prepared[index].state for index in heard])
-            for index, audio in zip(heard, codes, strict=True):
+            item.user_feature = features[0] if features.shape[0] else features.new_zeros(self.user_asr.output_dim)
+        # Voice-prompt and live agent audio are separate codec segments, matching training.
+        prompt_indices = [index for index, item in enumerate(prepared) if item.prompt_count]
+        if prompt_indices:
+            prompt_codes = self.encode_agent_audio_batch(
+                [
+                    prepared[index].state.voice_prompt[
+                        prepared[index].prompt_start * FRAME_SIZE : (
+                            prepared[index].prompt_start + prepared[index].prompt_count
+                        )
+                        * FRAME_SIZE
+                    ]
+                    for index in prompt_indices
+                ],
+                [prepared[index].state for index in prompt_indices],
+            )
+            for index, audio in zip(prompt_indices, prompt_codes, strict=True):
                 item = prepared[index]
-                item.prompt_latents = audio[: item.prompt_count]
-                if index in given:
-                    item.given_latent = audio[item.prompt_count]
+                item.prompt_latents = audio
+                if item.prompt_start + item.prompt_count == item.state.voice_prompt.numel() // FRAME_SIZE:
+                    item.state.input_mimi = self.audio_codec.new_state(1)
+        if given:
+            given_indices = sorted(given)
+            given_codes = self.encode_agent_audio_batch(
+                [given[index] for index in given_indices],
+                [prepared[index].state for index in given_indices],
+            )
+            for index, audio in zip(given_indices, given_codes, strict=True):
+                prepared[index].given_latent = audio[0]
         return prepared
 
     @cached_property
@@ -836,8 +832,11 @@ class DuplexIOForConditionalGeneration(
         sampling policy, which unconfigured sessions use, and for the policies
         the deployment declares. An undeclared policy captures on its first batch.
         """
+        if not self.vllm_config.model_config.enforce_eager:
+            self.model.warmup_attention_splits(self.vllm_config)
         if not self.full_cudagraph_enabled or self.frame_input_graphs:
             return
+        self.audio_codec.capture_graphs()
         device = self.channel_emb.device
         max_rows = self.vllm_config.scheduler_config.max_num_seqs
         for size in range(1, max_rows + 1):
@@ -894,7 +893,9 @@ class DuplexIOForConditionalGeneration(
             tensors = (rows[:size], parameters[:size], self.allow_all_bitmask[:size], self.no_recent_ids[:size])
             pool = next(iter(self.sampling_graphs.values())).graph.pool() if self.sampling_graphs else None
             self.sampling_graphs[key] = FrameInputGraph(
-                partial(self.sample_rows, top_k=top_k, support_width=width), tensors, pool,
+                partial(self.sample_rows, top_k=top_k, support_width=width),
+                tensors,
+                pool,
             )
 
     def project_positions(self, packed: Tensor, user_sources: Tensor, agent_sources: Tensor) -> tuple[Tensor]:
@@ -1459,11 +1460,10 @@ class DuplexIOForConditionalGeneration(
 
     def encode_agent_audio_batch(self, waveforms: list[Tensor], states: list[DuplexIORequestState]) -> list[Tensor]:
         """Continue each request's codec stream over its agent audio; return normalized latents."""
-        with self.autocast(waveforms[0]):
-            encoded, caches = self.audio_codec.encode_batch(
-                [waveform[None, None] for waveform in waveforms],
-                [state.input_mimi for state in states],
-            )
+        encoded, caches = self.audio_codec.encode_batch(
+            [waveform[None, None] for waveform in waveforms],
+            [state.input_mimi for state in states],
+        )
         for state, cache in zip(states, caches, strict=True):
             state.input_mimi = cache
         return [self.audio_representation.normalize(value[0].T) for value in encoded]
@@ -1472,7 +1472,7 @@ class DuplexIOForConditionalGeneration(
         if not latents:
             return []
         with torch.profiler.record_function("duplexio.output_codec_decode"):
-            raw = self.audio_representation.denormalize(torch.stack(latents))
+            raw = self.audio_representation.denormalize(torch.stack(latents).float())
             decoded, caches = self.audio_codec.decode_batch(
                 [latent[None, :, None] for latent in raw],
                 [state.output_mimi for state in states],
@@ -1540,7 +1540,7 @@ class DuplexIOForConditionalGeneration(
     def get_mamba_state_copy_func(
         cls,
     ) -> tuple[MambaStateCopyFunc, ...]:
-        return (get_conv_copy_spec,) + (get_temporal_copy_spec,) * 6
+        return (get_conv_copy_spec, get_temporal_copy_spec)
 
 
 def text_suppression_ids(tokenizer: TokenizerLike, silence_token_id: int) -> tuple[list[int], list[int]]:

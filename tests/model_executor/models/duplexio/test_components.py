@@ -82,23 +82,63 @@ def test_duplexio_config_round_trips_nested_text_config() -> None:
     assert restored.audio_adapter_config == {"hidden_size": 16}
 
 
-def test_duplexio_text_config_uses_one_dimensional_rope() -> None:
-    config = _config()
-    config.text_config.rope_parameters = {
+def test_duplexio_text_config_preserves_duplexio_mrope_across_round_trips() -> None:
+    raw_rope = {
         "mrope_interleaved": True,
         "mrope_section": [11, 11, 10],
         "partial_rotary_factor": 0.25,
         "rope_theta": 10_000_000,
         "rope_type": "default",
     }
+    config = DuplexIOConfig(
+        user_asr_config={"model_type": "nemotron_asr_streaming"},
+        text_config={
+            "model_type": "qwen3_5_text",
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 64,
+            "vocab_size": 128,
+            "layer_types": ["full_attention", "linear_attention"],
+            "rope_parameters": raw_rope,
+        },
+        flowmap_config={"mlp_dim": 16, "mlp_depth": 2, "inference_steps": 8, "sampling_temperature": 1.0},
+        audio_adapter_config={"hidden_size": 16},
+        pad_token_id=1,
+        silence_token_id=2,
+        sequence_layout="flat",
+    )
+    # Input dict must not be mutated in place.
+    assert raw_rope["mrope_section"] == [11, 11, 10] and raw_rope["mrope_interleaved"] is True
 
     restored = DuplexIOConfig.from_dict(config.to_dict())
-    rope_parameters = restored.get_text_config().rope_parameters
+    reused = DuplexIOConfig(
+        user_asr_config=config.user_asr_config,
+        text_config=config.text_config,
+        flowmap_config=config.flowmap_config,
+        pad_token_id=1,
+        silence_token_id=2,
+        sequence_layout="flat",
+    )
+    for candidate in (config, restored, reused):
+        text_cfg = candidate.get_text_config()
+        rope_parameters = text_cfg.rope_parameters
+        assert "mrope_section" not in rope_parameters
+        assert "mrope_interleaved" not in rope_parameters
+        assert rope_parameters["rope_theta"] == 10_000_000
+        assert rope_parameters["partial_rotary_factor"] == 0.25
+        assert text_cfg.duplexio_rope_parameters["mrope_section"] == [11, 11, 10]
+        assert text_cfg.duplexio_rope_parameters["mrope_interleaved"] is True
 
-    assert "mrope_section" not in rope_parameters
-    assert "mrope_interleaved" not in rope_parameters
-    assert rope_parameters["rope_theta"] == 10_000_000
-    assert rope_parameters["partial_rotary_factor"] == 0.25
+
+def test_duplexio_config_validates_user_token_projection_type() -> None:
+    assert _config().user_token_projection_type == "linear"
+    restored = DuplexIOConfig.from_dict(_config(user_token_projection_type="swiglu_mlp").to_dict())
+    assert restored.user_token_projection_type == "swiglu_mlp"
+    with pytest.raises(ValueError, match="user_token_projection_type"):
+        _config(user_token_projection_type="mlp")
 
 
 def test_flat_step_installs_passes_at_stable_buffers_and_resets_inert() -> None:
@@ -110,7 +150,10 @@ def test_flat_step_installs_passes_at_stable_buffers_and_resets_inert() -> None:
     step.install(positions, requests)
 
     torch.testing.assert_close(step.positions[: 2 * FRAME_POSITIONS], positions)
-    torch.testing.assert_close(step.rope[: 2 * FRAME_POSITIONS], positions[:, 0].long())
+    torch.testing.assert_close(
+        step.rope[: 2 * FRAME_POSITIONS],
+        torch.stack((positions[:, 0], positions[:, 1], positions[:, 1]), dim=-1).long(),
+    )
     assert step.request_count(2 * FRAME_POSITIONS) == 2
     # An empty step leaves nothing addressable: every position is a no-op of its own frame.
     step.reset()
@@ -176,6 +219,7 @@ def test_duplexio_gdn_cache_allocation_preserves_fp32_recurrence() -> None:
             torch.float32,
         )
     )
+    assert len(DuplexIOForConditionalGeneration.get_mamba_state_copy_func()) == len(planned)
 
 
 def test_duplexio_gdn_uses_its_own_backend() -> None:

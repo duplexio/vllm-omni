@@ -78,6 +78,13 @@ def test_sample_clips_are_listed_for_the_upload_control(tmp_path: Path) -> None:
     assert server.list_sample_clips(None) == []
 
 
+def test_sampling_defaults_accept_noise_free_flowmap_temperature(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.json"
+    cfg.write_text('{"flowmap_config": {"sampling_temperature": 0.0}}', encoding="utf-8")
+    defaults = server.load_sampling_defaults(cfg)
+    assert defaults["audio"] == {"temperature": 0.0}
+
+
 def test_voices_serves_only_listed_clips(tmp_path: Path) -> None:
     (tmp_path / "shared").mkdir()
     (tmp_path / "shared" / "alice.wav").write_bytes(b"RIFF")

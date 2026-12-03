@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from transformers import AutoConfig, PretrainedConfig
@@ -29,6 +30,7 @@ class DuplexIOConfig(PretrainedConfig):
         default_system_prompt: str = "",
         head_dtype: str = "float32",
         sequence_layout: str = "grid",
+        user_token_projection_type: str = "linear",
         duplexio_export_version: int = 0,
         **kwargs: Any,
     ) -> None:
@@ -42,6 +44,7 @@ class DuplexIOConfig(PretrainedConfig):
         self.silence_token_id = silence_token_id
         self.default_system_prompt = default_system_prompt
         self.sequence_layout = sequence_layout
+        self.user_token_projection_type = user_token_projection_type
         self.duplexio_export_version = duplexio_export_version
         self.validate()
 
@@ -72,6 +75,11 @@ class DuplexIOConfig(PretrainedConfig):
             )
         if self.pad_token_id is None:
             raise ValueError("DuplexIO requires a pad_token_id")
+        if self.user_token_projection_type not in ("linear", "swiglu_mlp"):
+            raise ValueError(
+                "DuplexIO user_token_projection_type must be 'linear' or 'swiglu_mlp', "
+                f"got {self.user_token_projection_type!r}"
+            )
         if self.user_asr_config.get("model_type") != "nemotron_asr_streaming":
             raise ValueError("DuplexIO requires a streaming Nemotron RNN-T user ASR encoder")
         for name in ("mlp_dim", "mlp_depth", "inference_steps"):
@@ -101,14 +109,18 @@ class DuplexIOConfig(PretrainedConfig):
 
 def _text_config(value: dict[str, Any] | PretrainedConfig) -> PretrainedConfig:
     if not isinstance(value, PretrainedConfig):
-        config = dict(value)
+        config = copy.deepcopy(dict(value))
         value = AutoConfig.for_model(config.pop("model_type"), **config)
-    # DuplexIO positions are 1-D frame indices. Qwen3.5's M-RoPE keys would make
-    # vLLM feed (3, num_tokens) positions; M-RoPE over identical position streams
-    # is standard RoPE, so dropping them changes nothing.
+    else:
+        value = copy.deepcopy(value)
+    # vLLM's generic runner gates its own M-RoPE position buffer on rope_parameters;
+    # DuplexIO drives MRotaryEmbedding from FlatStep.rope using duplexio_rope_parameters.
     rope_parameters = value.rope_parameters
     if rope_parameters:
-        value.duplexio_rope_parameters = dict(rope_parameters)
+        saved = getattr(value, "duplexio_rope_parameters", None)
+        full = dict(saved) if isinstance(saved, dict) else {}
+        full.update(rope_parameters)
+        value.duplexio_rope_parameters = full
         rope_parameters.pop("mrope_section", None)
         rope_parameters.pop("mrope_interleaved", None)
     return value

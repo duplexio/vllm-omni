@@ -92,6 +92,24 @@ def test_flat_attention_matches_masked_softmax(frames: int) -> None:
         if not slots and not row[7]:
             expected.zero_()
         torch.testing.assert_close(output[token].float(), expected, atol=2e-2, rtol=2e-2)
+    if frames == 1:
+        for explicit_splits in (1, 2, 4, 8, 16, 32):
+            split_out = flat_paged_attention(
+                query,
+                key,
+                value,
+                key_cache,
+                value_cache,
+                tables,
+                meta,
+                scale=scale,
+                ring_slots=ring_slots,
+                bos_base=bos_base,
+                persistent_base=persistent_base,
+                block_size=block_size,
+                splits=explicit_splits,
+            )
+            torch.testing.assert_close(split_out.float(), output.float(), atol=2e-2, rtol=2e-2)
 
 
 def reference_gdn(mixed, weight, g, beta, conv, state, slots, positions, requests, key_heads, key_dim, value_dim):

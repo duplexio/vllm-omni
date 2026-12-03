@@ -105,8 +105,11 @@ class Cursor:
     """What a request's positions so far leave behind."""
 
     row: int = 0  # The next causal step (and RoPE position for < v12).
-    live_rows: int = 0  # The real-time audio clock (MRoPE T for v12+).
-    text_pos: int = 0  # The async text/event clock (MRoPE H, W for v12+).
+    live_rows: int = 0  # Live rows so far, for KV ring eviction.
+    audio_pos: int = 0  # The 80 ms audio clock: voice-prompt and live frames (MRoPE T for v12+).
+    text_pos: int = (
+        0  # The logical text/event clock: non-prompt text and token-bearing live frames (MRoPE H, W for v12+).
+    )
     ring_keys: int = 0  # Keys written to the audio ring.
     bos_clocks: list[int] = field(default_factory=list)  # The audio clock of each BOS frame.
     bos_keys: int = 0  # Keys written to the BOS ring, two per BOS frame.
@@ -200,9 +203,10 @@ class FramePlanner:
             positions = []
             for stream, value in frame.entries:
                 clock = cursor.live_rows
-                a_rope = clock if rubato else cursor.row
-                t_rope = cursor.text_pos if rubato else cursor.row
                 if stream == PROMPT:
+                    cursor.audio_pos += 1
+                    a_rope = cursor.audio_pos if rubato else cursor.row
+                    t_rope = cursor.text_pos if rubato else cursor.row
                     position = Position(
                         Embed.AGENT_AUDIO,
                         value,
@@ -212,6 +216,9 @@ class FramePlanner:
                         gdn_stream=AGENT_AUDIO_STREAM,
                     )
                 else:
+                    cursor.text_pos += 1
+                    a_rope = cursor.audio_pos if rubato else cursor.row
+                    t_rope = cursor.text_pos if rubato else cursor.row
                     position = Position(
                         Embed.TOKEN,
                         value,
@@ -223,10 +230,9 @@ class FramePlanner:
                     )
                 positions.append(self.real(position, clock, Region.PERSISTENT))
                 cursor.row += 1
-                cursor.text_pos += 1
             while len(positions) < FRAME_POSITIONS:
-                a_rope = cursor.live_rows if rubato else cursor.row
-                t_rope = max(cursor.text_pos - 1, 0) if rubato else cursor.row
+                a_rope = cursor.audio_pos if rubato else cursor.row
+                t_rope = cursor.text_pos if rubato else cursor.row
                 positions.append(
                     self.invisible(
                         Position(Embed.NOOP, rope=cursor.row, audio_rope=a_rope, text_rope=t_rope),
@@ -238,8 +244,8 @@ class FramePlanner:
         row = cursor.row
         if frame.kind == FrameKind.BOS:
             cursor.bos_clocks.append(clock)
-            a_rope = clock if rubato else row
-            t_rope = max(cursor.text_pos - 1, 0) if rubato else row
+            a_rope = (cursor.audio_pos + 1) if rubato else row
+            t_rope = cursor.text_pos if rubato else row
             positions = [
                 self.invisible(Position(Embed.NOOP, rope=row, audio_rope=a_rope, text_rope=t_rope), clock),
                 self.invisible(
@@ -300,10 +306,11 @@ class FramePlanner:
                 cursor.row += 1
             return positions
         assert live_tokens is not None
+        cursor.audio_pos += 1
         if live_tokens:
             cursor.text_pos += 1
-        a_rope = clock if rubato else row
-        t_rope = max(cursor.text_pos - 1, 0) if rubato else row
+        a_rope = cursor.audio_pos if rubato else row
+        t_rope = cursor.text_pos if rubato else row
         positions = []
         for stream in (USER, AGENT, TOOL_CALL):
             token = live_tokens.get(stream)

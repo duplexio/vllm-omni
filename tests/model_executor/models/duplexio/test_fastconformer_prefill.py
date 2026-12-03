@@ -58,7 +58,7 @@ def test_batched_resampling_keeps_each_stream_history(device):
 
 @torch.inference_mode()
 def test_model_preprocess_batches_audio_without_persisting_prepared_results(encoder):
-    from tests.model_executor.models.duplexio.test_bulk_prefill import append_info, model_fixture, request_state
+    from tests.model_executor.models.duplexio.test_bulk_prefill import append_info, model_fixture, opened
 
     model = model_fixture()
     model.user_asr = encoder
@@ -66,9 +66,8 @@ def test_model_preprocess_batches_audio_without_persisting_prepared_results(enco
     infos = {}
     expected = {}
     for index in range(3):
-        state = request_state(model)
-        state.voice_prompt = torch.randn_like(state.voice_prompt) * 0.1
-        info = append_info(state, prefix=True, pcm=(torch.randn(1920) * 0.1).numpy().tobytes())
+        state = opened(model)
+        info = append_info(state, prefix=False, pcm=(torch.randn(1920) * 0.1).numpy().tobytes())
         tokens = info["duplex_prompt_len"]
         info["_omni_num_scheduled_tokens"] = tokens
         infos[str(index)] = info
@@ -86,8 +85,8 @@ def test_model_preprocess_batches_audio_without_persisting_prepared_results(enco
             torch.zeros(info["duplex_prompt_len"], dtype=torch.long), None, **info, **prepared[request_id]
         )
         torch.testing.assert_close(embeddings, expected[request_id][1], atol=2e-5, rtol=2e-4)
-        assert updates["duplexio_working_state"].frames_seen == 2
-        assert info["duplexio_model_state"].frames_seen == 0
+        assert updates["duplexio_working_state"].frames_seen == 3
+        assert info["duplexio_model_state"].frames_seen == 2
 
 
 @torch.inference_mode()

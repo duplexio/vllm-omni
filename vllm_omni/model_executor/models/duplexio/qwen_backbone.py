@@ -53,6 +53,7 @@ from vllm_omni.model_executor.models.duplexio.stream_attention import (
     ATTENTION_COLUMNS,
     REQUEST,
     SELF_KEY,
+    attention_splits,
     flat_paged_attention,
 )
 from vllm_omni.model_executor.models.duplexio.stream_gdn import (
@@ -612,6 +613,50 @@ class DuplexIOQwenModel(nn.Module):
             weights,
             mapper=self.hf_to_vllm_mapper,
         )
+
+    @torch.inference_mode()
+    def warmup_attention_splits(self, vllm_config: VllmConfig) -> None:
+        """Compile every reachable ``SPLITS`` specialization of ``flat_paged_attention`` on real cache strides."""
+        full_layer = next((layer.self_attn for layer in self.layers if layer.layer_type == "full_attention"), None)
+        if full_layer is None or full_layer.attn.kv_cache.numel() == 0:
+            return
+        self.step.reset()
+        device = full_layer.attn.kv_cache.device
+        hidden = torch.zeros(
+            (FRAME_POSITIONS, full_layer.hidden_size), dtype=vllm_config.model_config.dtype, device=device
+        )
+        qkv, _ = full_layer.qkv_proj(hidden)
+        q_gate, key, value = qkv.split([full_layer.q_size * 2, full_layer.kv_size, full_layer.kv_size], dim=-1)
+        query, _ = torch.chunk(q_gate.view(-1, full_layer.num_heads, 2 * full_layer.head_dim), 2, dim=-1)
+        query = full_layer.q_norm(query.contiguous()).view(FRAME_POSITIONS, full_layer.num_heads, full_layer.head_dim)
+        key = full_layer.k_norm(key.view(FRAME_POSITIONS, full_layer.num_kv_heads, full_layer.head_dim))
+        value = value.view(FRAME_POSITIONS, full_layer.num_kv_heads, full_layer.head_dim)
+        keys, values = full_layer.attn.kv_cache.transpose(1, 2).split(full_layer.head_dim, dim=-1)
+        spec = full_layer.attn.get_kv_cache_spec(vllm_config)
+        assert isinstance(spec, DuplexIOKVCacheSpec)
+        layout = spec.layout
+        tables = torch.zeros(
+            (vllm_config.scheduler_config.max_num_seqs, layout.max_blocks), dtype=torch.int32, device=device
+        )
+        max_splits = attention_splits(1, full_layer.num_kv_heads)
+        splits = 1
+        while splits <= max_splits:
+            flat_paged_attention(
+                query,
+                key,
+                value,
+                keys,
+                values,
+                tables,
+                self.step.positions[:FRAME_POSITIONS, ATTENTION],
+                scale=full_layer.attn.impl.scale,
+                ring_slots=layout.ring_slots,
+                bos_base=layout.bos_base,
+                persistent_base=layout.persistent_base,
+                block_size=layout.block_size,
+                splits=splits,
+            )
+            splits *= 2
 
 
 __all__ = [

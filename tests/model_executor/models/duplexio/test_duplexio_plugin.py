@@ -225,6 +225,16 @@ async def test_updates_change_nothing(model_config) -> None:
         plugin.runtime_config_for_update(instructed, runtime)
 
 
+@pytest.mark.asyncio
+async def test_unchanged_updates_skip_reference_loudness_normalization(model_config, monkeypatch) -> None:
+    plugin, runtime = await open_session(model_config)
+    monkeypatch.setattr(
+        f"{PLUGIN_MODULE}.voice_prompt_from_session",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected reference re-normalization")),
+    )
+    assert plugin.runtime_config_for_update(session_config(), runtime) == runtime
+
+
 def test_sampling_params_force_one_delta_token_per_append() -> None:
     plugin = DuplexIODuplexPlugin(lambda *args: None)
     default = SamplingParams(max_tokens=100)

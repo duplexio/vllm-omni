@@ -35,7 +35,7 @@ SESSION_COOKIE_NAME = "__Host-duplexio_session"
 class FlowMapSamplingDefaults(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    sampling_temperature: float = Field(gt=0)
+    sampling_temperature: float = Field(ge=0)
 
 
 class CheckpointSamplingDefaults(BaseModel):

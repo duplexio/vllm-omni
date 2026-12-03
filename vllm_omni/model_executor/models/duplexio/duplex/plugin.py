@@ -13,8 +13,10 @@ prediction k is live row k.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import hashlib
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -60,6 +62,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "duplexio_start_role",
         "duplexio_voice_prompt_pcm",
         "duplexio_voice_prompt_frames",
+        "duplexio_voice_prompt_sha256",
         "duplexio_system_token_ids",
         "duplexio_tools",
         "duplexio_tool_choice",
@@ -276,8 +279,9 @@ class DuplexIODuplexPlugin(DuplexModelPlugin):
         self.validate_client_extra_body(config.extra_body)
         require_full_duplex(config)
         assert model_config is not None
-        runtime_config = session_runtime_config(config, model_config)
-        self.tokenizer = cached_tokenizer_from_config(model_config)
+        # Loudness normalization, tokenizer load and schema validation run off the orchestrator loop.
+        runtime_config, tokenizer = await asyncio.to_thread(_prepare_session_runtime, config, model_config)
+        self.tokenizer = tokenizer
         self.voice_prompt_max_frames = model_config.hf_config.voice_prompt_max_frames
         self.data_plane.configure(
             self.tokenizer.backend_tokenizer, silence_token_id=model_config.hf_config.silence_token_id
@@ -322,13 +326,18 @@ class DuplexIODuplexPlugin(DuplexModelPlugin):
                 "DuplexIO has no named voices; supply ref_audio_data instead",
                 code="voice_update_unsupported",
             )
-        voice_prompt, _ = voice_prompt_from_session(config, self.voice_prompt_max_frames)
-        reject_changed_runtime_value(
-            voice_prompt,
-            current["duplexio_voice_prompt_pcm"],
-            message="DuplexIO cannot change the reference audio after a session is created",
-            code="voice_update_unsupported",
-        )
+        if (
+            config.ref_audio
+            or "ref_audio_path" in config.extra_body
+            or voice_prompt_input_sha256(config.extra_body) != current.get("duplexio_voice_prompt_sha256")
+        ):
+            voice_prompt, _ = voice_prompt_from_session(config, self.voice_prompt_max_frames)
+            reject_changed_runtime_value(
+                voice_prompt,
+                current["duplexio_voice_prompt_pcm"],
+                message="DuplexIO cannot change the reference audio after a session is created",
+                code="voice_update_unsupported",
+            )
         return dict(current)
 
     def runtime_config_for_function_output(
@@ -376,6 +385,18 @@ class DuplexIODuplexPlugin(DuplexModelPlugin):
         return {**current, "duplexio_tool_results": remaining}
 
 
+def _prepare_session_runtime(config: DuplexSessionConfig, model_config: ModelConfig) -> tuple[dict[str, object], Any]:
+    return session_runtime_config(config, model_config), cached_tokenizer_from_config(model_config)
+
+
+def voice_prompt_input_sha256(extra_body: Mapping[str, object]) -> str:
+    audio_data = extra_body.get("ref_audio_data")
+    fmt = extra_body.get("ref_audio_format", "pcm_f32le")
+    rate = extra_body.get("ref_audio_sample_rate", SAMPLE_RATE)
+    encoded_audio = audio_data.encode() if isinstance(audio_data, str) else repr(audio_data).encode()
+    return hashlib.sha256(f"{fmt}:{rate}:".encode() + encoded_audio).hexdigest()
+
+
 def session_runtime_config(config: DuplexSessionConfig, model_config: ModelConfig) -> dict[str, object]:
     """Validate a session and render its prompt, voice, tools and sampling; realtime and offline sessions share it."""
     hf_config = model_config.hf_config
@@ -398,6 +419,7 @@ def session_runtime_config(config: DuplexSessionConfig, model_config: ModelConfi
         "duplexio_start_role": start_role,
         "duplexio_voice_prompt_pcm": voice_prompt,
         "duplexio_voice_prompt_frames": voice_prompt_frames,
+        "duplexio_voice_prompt_sha256": voice_prompt_input_sha256(config.extra_body),
         "duplexio_scheduler_token_id": hf_config.pad_token_id,
         "duplexio_tools": tools,
         "duplexio_tool_choice": tool_choice,

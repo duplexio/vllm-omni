@@ -227,6 +227,7 @@ def flat_paged_attention(
     bos_base: int,
     persistent_base: int,
     block_size: int,
+    splits: int | None = None,
 ) -> Tensor:
     """Attend ``(tokens, heads, dim)`` queries of whole frames to the paged cache and their own keys.
 
@@ -239,7 +240,7 @@ def flat_paged_attention(
     groups = heads // kv_heads
     frames = tokens // FRAME_POSITIONS
     rows = triton.next_power_of_2(max(16, FRAME_POSITIONS * groups))
-    splits = attention_splits(frames, kv_heads)
+    splits = attention_splits(frames, kv_heads) if splits is None else splits
     programs = frames * kv_heads * splits
     partial = torch.empty((programs, rows, dim), dtype=torch.float32, device=query.device)
     stats = torch.empty((programs, rows, 2), dtype=torch.float32, device=query.device)
@@ -301,4 +302,4 @@ def flat_paged_attention(
     return output
 
 
-__all__ = ["ATTENTION_COLUMNS", "REQUEST", "SELF_KEY", "flat_paged_attention"]
+__all__ = ["ATTENTION_COLUMNS", "REQUEST", "SELF_KEY", "attention_splits", "flat_paged_attention"]
