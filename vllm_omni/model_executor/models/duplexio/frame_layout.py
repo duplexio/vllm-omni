@@ -44,10 +44,8 @@ BOS_AGENT_AUDIO_SLOT = NUM_TEXT_STREAMS + 3
 QUERY_SLOT_OFFSET = NUM_TEXT_STREAMS + 4
 SLOT_COUNT = QUERY_SLOT_OFFSET + NUM_TEXT_STREAMS
 
-# GatedDeltaNet streams: the four text streams, then user and agent audio. BOS
-# audio cells step the audio streams; a query steps (without committing) its own.
-USER_AUDIO_STREAM, AGENT_AUDIO_STREAM = NUM_TEXT_STREAMS, NUM_TEXT_STREAMS + 1
-NUM_GDN_STREAMS = NUM_TEXT_STREAMS + 2
+# Single shared GatedDeltaNet state per sequence; queries read it without committing.
+NUM_GDN_STREAMS = 1
 
 # One frame: [user token or no-op, agent token or query, tool token or query, U, A].
 FRAME_POSITIONS = 5

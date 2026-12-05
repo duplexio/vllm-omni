@@ -27,7 +27,6 @@ from enum import IntEnum
 
 from vllm_omni.model_executor.models.duplexio.frame_layout import (
     AGENT,
-    AGENT_AUDIO_STREAM,
     BOS_AGENT_AUDIO_SLOT,
     BOS_USER_AUDIO_SLOT,
     FRAME_POSITIONS,
@@ -35,7 +34,6 @@ from vllm_omni.model_executor.models.duplexio.frame_layout import (
     SYSTEM,
     TOOL_CALL,
     USER,
-    USER_AUDIO_STREAM,
 )
 
 
@@ -134,7 +132,7 @@ class Position:
     region: Region = Region.PERSISTENT
     ranges: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
     own_key: bool = False  # Attends to its own key, which the cache does not hold.
-    gdn_stream: int = USER
+    gdn_stream: int = 0
     gdn_real: bool = False
 
 
@@ -213,7 +211,6 @@ class FramePlanner:
                         rope=cursor.row,
                         audio_rope=a_rope,
                         text_rope=t_rope,
-                        gdn_stream=AGENT_AUDIO_STREAM,
                     )
                 else:
                     cursor.text_pos += 1
@@ -226,7 +223,6 @@ class FramePlanner:
                         rope=cursor.row,
                         audio_rope=a_rope,
                         text_rope=t_rope,
-                        gdn_stream=stream,
                     )
                 positions.append(self.real(position, clock, Region.PERSISTENT))
                 cursor.row += 1
@@ -255,7 +251,6 @@ class FramePlanner:
                         rope=row,
                         audio_rope=a_rope,
                         text_rope=t_rope,
-                        gdn_stream=AGENT,
                     ),
                     clock,
                 ),
@@ -266,7 +261,6 @@ class FramePlanner:
                         rope=row,
                         audio_rope=a_rope,
                         text_rope=t_rope,
-                        gdn_stream=TOOL_CALL,
                     ),
                     clock,
                 ),
@@ -279,7 +273,6 @@ class FramePlanner:
                         rope=row,
                         audio_rope=a_rope,
                         text_rope=t_rope,
-                        gdn_stream=USER_AUDIO_STREAM,
                     ),
                     clock,
                     Region.BOS,
@@ -293,7 +286,6 @@ class FramePlanner:
                         rope=row,
                         audio_rope=a_rope,
                         text_rope=t_rope,
-                        gdn_stream=AGENT_AUDIO_STREAM,
                     ),
                     clock,
                     Region.BOS,
@@ -324,7 +316,6 @@ class FramePlanner:
                             rope=row,
                             audio_rope=a_rope,
                             text_rope=t_rope,
-                            gdn_stream=stream,
                         ),
                         clock,
                         Region.PERSISTENT,
@@ -343,14 +334,13 @@ class FramePlanner:
                             rope=row,
                             audio_rope=a_rope,
                             text_rope=t_rope,
-                            gdn_stream=stream,
                         ),
                         clock,
                     )
                 )
         positions.append(
             self.real(
-                Position(Embed.USER_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope, gdn_stream=USER_AUDIO_STREAM),
+                Position(Embed.USER_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope),
                 clock,
                 Region.RING,
             )
@@ -358,7 +348,7 @@ class FramePlanner:
         positions.append(
             self.real(
                 Position(
-                    Embed.AGENT_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope, gdn_stream=AGENT_AUDIO_STREAM
+                    Embed.AGENT_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope
                 ),
                 clock,
                 Region.RING,
