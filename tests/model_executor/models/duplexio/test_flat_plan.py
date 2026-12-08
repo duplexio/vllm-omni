@@ -200,22 +200,22 @@ def test_v12_planned_ranges_and_rubato_clocks(window: int) -> None:
     assert (positions[35].audio_rope, positions[35].text_rope) == (6, 5)  # resumed live: audio=6 (equidistant!)
 
 
-def test_frames_step_shared_gdn_stream() -> None:
+def test_frames_step_two_stream_gdn() -> None:
     planner = FramePlanner(Cursor(), audio_window_frames=10, max_persistent_keys=100)
     bos = planner.plan(Frame(FrameKind.BOS))
     assert [(p.embed, p.value, p.gdn_stream, p.gdn_real) for p in bos[1:]] == [
         (Embed.CELL, QUERY_SLOT_OFFSET + AGENT, 0, False),
         (Embed.CELL, QUERY_SLOT_OFFSET + TOOL_CALL, 0, False),
-        (Embed.CELL, 6, 0, True),
-        (Embed.CELL, 7, 0, True),
+        (Embed.CELL, 6, 1, True),
+        (Embed.CELL, 7, 1, True),
     ]
     live = planner.plan(Frame(FrameKind.LIVE), {USER: 5, TOOL_CALL: 6})
     assert [(p.embed, p.gdn_stream, p.gdn_real) for p in live] == [
         (Embed.TOKEN, 0, True),
         (Embed.CELL, 0, False),
         (Embed.TOKEN, 0, True),
-        (Embed.USER_AUDIO, 0, True),
-        (Embed.AGENT_AUDIO, 0, True),
+        (Embed.USER_AUDIO, 1, True),
+        (Embed.AGENT_AUDIO, 1, True),
     ]
     assert live[0].stream == USER and live[2].stream == TOOL_CALL
 

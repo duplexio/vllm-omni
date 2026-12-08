@@ -28,6 +28,7 @@ from enum import IntEnum
 from vllm_omni.model_executor.models.duplexio.frame_layout import (
     AGENT,
     BOS_AGENT_AUDIO_SLOT,
+    GDN_AUDIO_STREAM,
     BOS_USER_AUDIO_SLOT,
     FRAME_POSITIONS,
     QUERY_SLOT_OFFSET,
@@ -210,8 +211,7 @@ class FramePlanner:
                         value,
                         rope=cursor.row,
                         audio_rope=a_rope,
-                        text_rope=t_rope,
-                    )
+                        text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM)
                 else:
                     cursor.text_pos += 1
                     a_rope = cursor.audio_pos if rubato else cursor.row
@@ -272,8 +272,7 @@ class FramePlanner:
                         BOS_USER_AUDIO_SLOT,
                         rope=row,
                         audio_rope=a_rope,
-                        text_rope=t_rope,
-                    ),
+                        text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
                     clock,
                     Region.BOS,
                 )
@@ -285,8 +284,7 @@ class FramePlanner:
                         BOS_AGENT_AUDIO_SLOT,
                         rope=row,
                         audio_rope=a_rope,
-                        text_rope=t_rope,
-                    ),
+                        text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
                     clock,
                     Region.BOS,
                 )
@@ -340,7 +338,7 @@ class FramePlanner:
                 )
         positions.append(
             self.real(
-                Position(Embed.USER_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope),
+                Position(Embed.USER_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
                 clock,
                 Region.RING,
             )
@@ -348,8 +346,7 @@ class FramePlanner:
         positions.append(
             self.real(
                 Position(
-                    Embed.AGENT_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope
-                ),
+                    Embed.AGENT_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
                 clock,
                 Region.RING,
             )
