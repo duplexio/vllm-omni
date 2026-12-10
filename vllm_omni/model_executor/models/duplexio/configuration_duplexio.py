@@ -30,7 +30,6 @@ class DuplexIOConfig(PretrainedConfig):
         default_system_prompt: str = "",
         head_dtype: str = "float32",
         sequence_layout: str = "grid",
-        user_token_projection_type: str = "linear",
         duplexio_export_version: int = 0,
         **kwargs: Any,
     ) -> None:
@@ -44,7 +43,6 @@ class DuplexIOConfig(PretrainedConfig):
         self.silence_token_id = silence_token_id
         self.default_system_prompt = default_system_prompt
         self.sequence_layout = sequence_layout
-        self.user_token_projection_type = user_token_projection_type
         self.duplexio_export_version = duplexio_export_version
         self.validate()
 
@@ -75,11 +73,6 @@ class DuplexIOConfig(PretrainedConfig):
             )
         if self.pad_token_id is None:
             raise ValueError("DuplexIO requires a pad_token_id")
-        if self.user_token_projection_type not in ("linear", "swiglu_mlp"):
-            raise ValueError(
-                "DuplexIO user_token_projection_type must be 'linear' or 'swiglu_mlp', "
-                f"got {self.user_token_projection_type!r}"
-            )
         if self.user_asr_config.get("model_type") != "nemotron_asr_streaming":
             raise ValueError("DuplexIO requires a streaming Nemotron RNN-T user ASR encoder")
         for name in ("mlp_dim", "mlp_depth", "inference_steps"):

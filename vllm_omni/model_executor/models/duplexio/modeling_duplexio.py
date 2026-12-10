@@ -35,10 +35,7 @@ from vllm.tokenizers import TokenizerLike, cached_tokenizer_from_config
 from vllm.v1.sample.metadata import SamplingMetadata
 
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
-from vllm_omni.model_executor.models.duplexio.audio_adapters import (
-    AudioInputAdapter,
-    SwiGLUNormProjection,
-)
+from vllm_omni.model_executor.models.duplexio.audio_adapters import AudioInputAdapter
 from vllm_omni.model_executor.models.duplexio.audio_representation import ContinuousAudioRepresentation
 from vllm_omni.model_executor.models.duplexio.configuration_duplexio import (
     DuplexIOConfig,
@@ -398,11 +395,6 @@ class DuplexIOForConditionalGeneration(
             hidden_size,
         )
         # Decisions read single positions: the user's at U, the agent's and tool's at A.
-        self.user_token_projection: nn.Module = (
-            SwiGLUNormProjection(hidden_size)
-            if config.user_token_projection_type == "swiglu_mlp"
-            else nn.Linear(hidden_size, hidden_size)
-        )
         self.user_emit_head = nn.Linear(hidden_size, 1)
         self.agent_emit_head = nn.Linear(hidden_size, 1)
         self.tool_call_emit_head = nn.Linear(hidden_size, 1)
@@ -1240,7 +1232,7 @@ class DuplexIOForConditionalGeneration(
         U carries the user's word and emit, A the agent's and tool's emits.
         """
         user, agent = rows[:, USER_AUDIO_INDEX], rows[:, AGENT_AUDIO_INDEX]
-        projected = torch.cat((rows[:, AGENT_CELL_INDEX], rows[:, TOOL_CELL_INDEX], self.user_token_projection(user)))
+        projected = torch.cat((rows[:, AGENT_CELL_INDEX], rows[:, TOOL_CELL_INDEX], user))
         logits = self.logits_processor(self.lm_head, projected)
         logits = logits.view(3, rows.shape[0], -1).transpose(0, 1)
         emit_logits = torch.cat(
