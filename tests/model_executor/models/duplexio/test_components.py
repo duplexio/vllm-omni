@@ -263,7 +263,7 @@ def test_checkpoint_names_map_onto_the_flat_heads() -> None:
     nn.Module.__init__(model)
     model.lm_head = nn.Linear(4, 8, bias=False)
     model.channel_emb = nn.Parameter(torch.zeros(4, 4))
-    model.flat_cell_emb = nn.Parameter(torch.zeros(SLOT_COUNT, 4))
+    model.query_emb = nn.Parameter(torch.zeros(4, 4))
     model.user_emit_head = nn.Linear(4, 1)
     weights = {name: torch.randn_like(value) for name, value in model.state_dict().items()}
     checkpoint = {

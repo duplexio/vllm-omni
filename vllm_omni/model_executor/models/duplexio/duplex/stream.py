@@ -64,14 +64,9 @@ class DuplexIOStream:
         self.max_rows = engine.model_config.max_model_len // FRAME_POSITIONS
         self.inputs: asyncio.Queue[StreamingInput] = asyncio.Queue()
         self.tool_generation = 0
+        self._opened = False
         params = stage_sampling_params(tuple(engine.default_sampling_params_list))
         self.outputs = engine.generate(self.stream(), sampling_params_list=list(params), request_id=request_id)
-        self.put(
-            *append_fields(
-                runtime_config, b"", prefix=True, tool_token_ids=[], tool_generation=0, decode_audio=decode_audio
-            ),
-            final=False,
-        )
 
     @classmethod
     def open(
@@ -128,10 +123,12 @@ class DuplexIOStream:
         tool_token_ids = [token for output in tool_results for token in tool_result_token_ids(self.tokenizer, output)]
         if tool_token_ids:
             self.tool_generation += 1
+        prefix = not self._opened
+        self._opened = True
         prompt_token_ids, fields = append_fields(
             self.runtime_config,
             pcm,
-            prefix=False,
+            prefix=prefix,
             tool_token_ids=tool_token_ids,
             tool_generation=self.tool_generation if tool_token_ids else 0,
             decode_audio=decode_audio,

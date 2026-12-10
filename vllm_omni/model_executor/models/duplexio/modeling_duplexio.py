@@ -358,8 +358,8 @@ class DuplexIOForConditionalGeneration(
             )
         # Each text stream's role embedding, added to its tokens.
         self.channel_emb = nn.Parameter(torch.zeros(len(TEXT_STREAM_NAMES), hidden_size))
-        # The learned BOS audio cells and queries, by flat slot.
-        self.flat_cell_emb = nn.Parameter(torch.zeros(SLOT_COUNT, hidden_size))
+        # Learned query embeddings per stream for live frames without an emitted token.
+        self.query_emb = nn.Parameter(torch.zeros(len(TEXT_STREAM_NAMES), hidden_size))
         # The step's flat addressing, installed before the backbone runs.
         self.step = self.model.step
         self.step_inputs: PassInputs | None = None
@@ -723,7 +723,7 @@ class DuplexIOForConditionalGeneration(
         silence = self.silence_token_id
         for frame in frames:
             if frame.kind == FrameKind.LIVE:
-                tokens = self.live_tokens(state, item.given)
+                tokens = (silence, silence, silence) if len(state.frames) > 1 and item.given is None else self.live_tokens(state, item.given)
                 self.record_recent_words(state, tokens)
                 live = {
                     stream: token
@@ -911,7 +911,7 @@ class DuplexIOForConditionalGeneration(
             user = self.user_audio_input_adapter(user_sources)
             agent = self.agent_audio_input_adapter(agent_sources)
         text = self.model.embed_input_ids(torch.where(token, value, 0)) + self.channel_emb[stream]
-        cells = self.flat_cell_emb[torch.where(cell, value, 0)]
+        cells = self.query_emb[torch.where(cell, value, 0)]
         embeddings = torch.where(token[:, None], text, torch.zeros_like(text))
         embeddings = torch.where(cell[:, None], cells.to(text.dtype), embeddings)
         embeddings = torch.where((kind == int(Embed.USER_AUDIO))[:, None], user[user_index].to(text.dtype), embeddings)
