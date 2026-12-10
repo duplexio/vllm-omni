@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace
 from enum import IntEnum
 
 from vllm_omni.model_executor.models.duplexio.frame_layout import (
+    AGENT,
     FRAME_POSITIONS,
     GDN_AUDIO_STREAM,
     SYSTEM,
