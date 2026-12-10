@@ -133,14 +133,6 @@ def test_duplexio_text_config_preserves_duplexio_mrope_across_round_trips() -> N
         assert text_cfg.duplexio_rope_parameters["mrope_interleaved"] is True
 
 
-def test_duplexio_config_validates_user_token_projection_type() -> None:
-    assert _config().user_token_projection_type == "linear"
-    restored = DuplexIOConfig.from_dict(_config(user_token_projection_type="swiglu_mlp").to_dict())
-    assert restored.user_token_projection_type == "swiglu_mlp"
-    with pytest.raises(ValueError, match="user_token_projection_type"):
-        _config(user_token_projection_type="mlp")
-
-
 def test_flat_step_installs_passes_at_stable_buffers_and_resets_inert() -> None:
     step = FlatStep(4 * FRAME_POSITIONS, torch.device("cpu"))
     pointers = (step.positions.data_ptr(), step.rope.data_ptr(), step.requests.data_ptr())

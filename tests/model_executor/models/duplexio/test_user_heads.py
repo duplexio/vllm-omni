@@ -11,7 +11,6 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
 from tests.model_executor.models.duplexio.reference_sampling import sample_text_batch
-from vllm_omni.model_executor.models.duplexio.audio_adapters import SwiGLUNormProjection
 from vllm_omni.model_executor.models.duplexio.frame_layout import FRAME_POSITIONS
 from vllm_omni.model_executor.models.duplexio.modeling_duplexio import (
     DuplexIOForConditionalGeneration,
@@ -35,7 +34,6 @@ def head_model(device="cpu"):
     model.silence_token_id = 0
     model.lm_head = nn.Linear(32, 64, bias=False)
     model.lm_head.quant_method = UnquantizedEmbeddingMethod()
-    model.user_token_projection = nn.Linear(32, 32)
     model.user_emit_head = nn.Linear(32, 1)
     model.agent_emit_head = nn.Linear(32, 1)
     model.tool_call_emit_head = nn.Linear(32, 1)
@@ -137,44 +135,18 @@ def test_saturated_bernoulli_probabilities_are_recorded_exactly():
     assert emit_logprobs.tolist() == [0.0, 0.0]
 
 
-def test_checkpoint_loader_loads_both_user_heads_in_place():
+def test_checkpoint_loader_loads_user_emit_head_in_place():
     model = head_model()
     pointers = {name: p.data_ptr() for name, p in model.named_parameters()}
     weights = [(name, torch.full_like(p, 0.25)) for name, p in model.named_parameters() if name.startswith("user_")]
     with torch.inference_mode():
         loaded = model.load_weights(weights)
     assert loaded == {name for name, _ in weights}
-    assert len(loaded) == 4
+    assert len(loaded) == 2
     for name, expected in weights:
         actual = model.get_parameter(name)
         assert actual.data_ptr() == pointers[name]
         torch.testing.assert_close(actual, expected)
-
-
-def test_swiglu_user_token_projection_loads_in_place_and_projects_user_cell():
-    model = head_model()
-    model.user_token_projection = SwiGLUNormProjection(32)
-    pointers = {name: p.data_ptr() for name, p in model.named_parameters()}
-    weights = [
-        (name, torch.full_like(p, 0.125))
-        for name, p in model.named_parameters()
-        if name.startswith("user_token_projection.")
-    ]
-    with torch.inference_mode():
-        loaded = model.load_weights(weights)
-    assert loaded == {
-        "user_token_projection.gate_up_proj.weight",
-        "user_token_projection.output_proj.weight",
-        "user_token_projection.norm.weight",
-    }
-    for name, expected in weights:
-        actual = model.get_parameter(name)
-        assert actual.data_ptr() == pointers[name]
-        torch.testing.assert_close(actual, expected)
-    rows = torch.randn(2, FRAME_POSITIONS, 32)
-    logits, _ = model.project_text(rows)
-    assert logits.shape == (2, 3, 64)
-    assert torch.isfinite(logits).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph required")
