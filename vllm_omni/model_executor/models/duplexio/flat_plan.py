@@ -21,17 +21,12 @@ frame out from it, as ``duplexio.decode.Decoder`` appends it, and advances it.
 
 from __future__ import annotations
 
-import bisect
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from enum import IntEnum
 
 from vllm_omni.model_executor.models.duplexio.frame_layout import (
-    AGENT,
-    BOS_AGENT_AUDIO_SLOT,
-    GDN_AUDIO_STREAM,
-    BOS_USER_AUDIO_SLOT,
     FRAME_POSITIONS,
-    QUERY_SLOT_OFFSET,
+    GDN_AUDIO_STREAM,
     SYSTEM,
     TOOL_CALL,
     USER,
@@ -42,7 +37,6 @@ class Region(IntEnum):
     """The KV region a key is written to."""
 
     RING = 0  # Live audio, modulo the ring.
-    BOS = 1  # BOS frames' audio, modulo the ring.
     PERSISTENT = 2  # Tokens and the pinned voice prompt.
 
 
@@ -51,14 +45,13 @@ class Embed(IntEnum):
 
     NOOP = 0  # Zero.
     TOKEN = 1  # The token's embedding plus its stream's channel embedding.
-    CELL = 2  # A learned cell, ``flat_cell_emb[slot]``.
+    CELL = 2  # A learned query cell, ``query_emb[stream]``.
     USER_AUDIO = 3  # The user adapter over the frame's encoder features.
     AGENT_AUDIO = 4  # The agent adapter over an agent latent.
 
 
 class FrameKind(IntEnum):
     TEXT = 0
-    BOS = 1
     LIVE = 2
 
 
@@ -76,14 +69,13 @@ PROMPT = -1  # A text-frame entry that is a pinned voice-prompt row; its id is t
 def append_frames(
     prompt_rows: int, system_token_ids: tuple[int, ...], tool_token_ids: tuple[int, ...], *, opening: bool
 ) -> list[Frame]:
-    """The frames of one append: the session's opening one, or a user-audio one."""
-    text = [(SYSTEM, token) for token in tool_token_ids]
-    frames = [] if opening else [Frame(FrameKind.LIVE)]
+    """The frames of one append: optional prefix/tool text rows, always ending with the live frame."""
+    text: list[tuple[int, int]] = []
     if opening:
-        text = [(PROMPT, row) for row in range(prompt_rows)] + [(SYSTEM, token) for token in system_token_ids] + text
-    if text or opening:
-        frames += [*text_frames(text), Frame(FrameKind.BOS)]
-    return frames
+        text += [(PROMPT, row) for row in range(prompt_rows)]
+        text += [(SYSTEM, token) for token in system_token_ids]
+    text += [(SYSTEM, token) for token in tool_token_ids]
+    return [*text_frames(text), Frame(FrameKind.LIVE)]
 
 
 def text_frames(entries: list[tuple[int, int]]) -> list[Frame]:
@@ -96,7 +88,7 @@ def text_frames(entries: list[tuple[int, int]]) -> list[Frame]:
 def append_frame_count(prompt_rows: int, system_tokens: int, tool_tokens: int, *, opening: bool) -> int:
     """``len(append_frames(...))`` from the counts alone, for the scheduler side."""
     text = tool_tokens + (prompt_rows + system_tokens if opening else 0)
-    return (0 if opening else 1) + (-(-text // FRAME_POSITIONS) + 1 if text or opening else 0)
+    return -(-text // FRAME_POSITIONS) + 1
 
 
 @dataclass
@@ -110,13 +102,11 @@ class Cursor:
         0  # The logical text/event clock: non-prompt text and token-bearing live frames (MRoPE H, W for v12+).
     )
     ring_keys: int = 0  # Keys written to the audio ring.
-    bos_clocks: list[int] = field(default_factory=list)  # The audio clock of each BOS frame.
-    bos_keys: int = 0  # Keys written to the BOS ring, two per BOS frame.
     persistent_keys: int = 0
     gdn_fresh: bool = True  # No position has written the request's GDN slot yet.
 
     def fork(self) -> Cursor:
-        return replace(self, bos_clocks=list(self.bos_clocks))
+        return replace(self)
 
 
 @dataclass
@@ -166,8 +156,7 @@ class FramePlanner:
         cursor = self.cursor
         oldest = clock - self.audio_window_frames
         audio_start = min(2 * (max(1, oldest) - 1), cursor.ring_keys)
-        bos_start = min(2 * bisect.bisect_left(cursor.bos_clocks, oldest), cursor.bos_keys)
-        return (audio_start, cursor.ring_keys, bos_start, cursor.bos_keys, 0, cursor.persistent_keys)
+        return (audio_start, cursor.ring_keys, 0, 0, 0, cursor.persistent_keys)
 
     def real(self, position: Position, clock: int, region: Region) -> Position:
         """Write ``position``'s key to ``region``, then let it see everything up to and including it."""
@@ -176,9 +165,6 @@ class FramePlanner:
         if region == Region.RING:
             position.write = cursor.ring_keys % self.ring_slots
             cursor.ring_keys += 1
-        elif region == Region.BOS:
-            position.write = cursor.bos_keys % self.ring_slots
-            cursor.bos_keys += 1
         else:
             if cursor.persistent_keys >= self.max_persistent_keys:
                 raise RuntimeError("DuplexIO request exceeded its persistent KV capacity")
@@ -238,63 +224,6 @@ class FramePlanner:
             return positions
         clock = cursor.live_rows + 1
         row = cursor.row
-        if frame.kind == FrameKind.BOS:
-            cursor.bos_clocks.append(clock)
-            a_rope = (cursor.audio_pos + 1) if rubato else row
-            t_rope = cursor.text_pos if rubato else row
-            positions = [
-                self.invisible(Position(Embed.NOOP, rope=row, audio_rope=a_rope, text_rope=t_rope), clock),
-                self.invisible(
-                    Position(
-                        Embed.CELL,
-                        QUERY_SLOT_OFFSET + AGENT,
-                        rope=row,
-                        audio_rope=a_rope,
-                        text_rope=t_rope,
-                    ),
-                    clock,
-                ),
-                self.invisible(
-                    Position(
-                        Embed.CELL,
-                        QUERY_SLOT_OFFSET + TOOL_CALL,
-                        rope=row,
-                        audio_rope=a_rope,
-                        text_rope=t_rope,
-                    ),
-                    clock,
-                ),
-            ]
-            positions.append(
-                self.real(
-                    Position(
-                        Embed.CELL,
-                        BOS_USER_AUDIO_SLOT,
-                        rope=row,
-                        audio_rope=a_rope,
-                        text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
-                    clock,
-                    Region.BOS,
-                )
-            )
-            positions.append(
-                self.real(
-                    Position(
-                        Embed.CELL,
-                        BOS_AGENT_AUDIO_SLOT,
-                        rope=row,
-                        audio_rope=a_rope,
-                        text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
-                    clock,
-                    Region.BOS,
-                )
-            )
-            if rubato:
-                frame_ranges = self.ranges(clock)
-                for pos in positions:
-                    pos.ranges = frame_ranges
-                cursor.row += 1
-            return positions
         assert live_tokens is not None
         cursor.audio_pos += 1
         if live_tokens:
@@ -328,7 +257,7 @@ class FramePlanner:
                     self.invisible(
                         Position(
                             Embed.CELL,
-                            QUERY_SLOT_OFFSET + stream,
+                            stream,
                             rope=row,
                             audio_rope=a_rope,
                             text_rope=t_rope,
