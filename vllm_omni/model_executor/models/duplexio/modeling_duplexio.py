@@ -63,7 +63,6 @@ from vllm_omni.model_executor.models.duplexio.frame_layout import (
     AGENT_CELL_INDEX,
     FRAME_POSITIONS,
     FRAME_SIZE,
-    QUERY_SLOT_OFFSET,
     SAMPLE_RATE,
     TEXT_STREAM_NAMES,
     TOOL_CALL,
@@ -838,8 +837,8 @@ class DuplexIOForConditionalGeneration(
             # Live frames without tokens: a no-op, two queries, then the frame's audio.
             frame = [
                 (Embed.NOOP, 0, 0, 0, 0),
-                (Embed.CELL, QUERY_SLOT_OFFSET + AGENT, 0, 0, 0),
-                (Embed.CELL, QUERY_SLOT_OFFSET + TOOL_CALL, 0, 0, 0),
+                (Embed.CELL, AGENT, 0, 0, 0),
+                (Embed.CELL, TOOL_CALL, 0, 0, 0),
             ]
             packed = torch.tensor(
                 [
