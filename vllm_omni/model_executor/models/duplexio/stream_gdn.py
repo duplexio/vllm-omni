@@ -87,6 +87,7 @@ def flat_gdn_kernel(
     V: tl.constexpr,
     BV: tl.constexpr,
     STREAMS: tl.constexpr,
+    TEXT_AND_ALL: tl.constexpr,
 ):
     """One (request, stream, value head, value tile): step the stream's positions in order."""
     i_v, i_segment = tl.program_id(0), tl.program_id(1)
@@ -141,7 +142,11 @@ def flat_gdn_kernel(
     committed = fresh.to(tl.int32)
     for p in tl.range(start, end):
         meta = positions + p * stride_positions
-        if tl.load(meta) == stream:
+        pos_stream = tl.load(meta)
+        commit = tl.load(meta + 1) != 0
+        is_primary = pos_stream == stream
+        is_shadow = TEXT_AND_ALL & (stream == 1) & (pos_stream == 0) & commit
+        if is_primary | is_shadow:
             row = x + p * stride_x
             xq = tl.load(row + q_channel).to(tl.float32)
             xk = tl.load(row + k_channel).to(tl.float32)
@@ -160,9 +165,10 @@ def flat_gdn_kernel(
             stepped = b_h * tl.exp(b_g)
             b_v = b_beta * (b_v - tl.sum(stepped * b_k[:, None], 0))
             stepped += b_k[:, None] * b_v[None, :]
-            b_o = tl.sum(stepped * b_q[:, None], 0)
-            tl.store(output + (p * HV + i_hv) * V + o_v, b_o.to(output.dtype.element_ty))
-            if tl.load(meta + 1) != 0:
+            if is_primary:
+                b_o = tl.sum(stepped * b_q[:, None], 0)
+                tl.store(output + (p * HV + i_hv) * V + o_v, b_o.to(output.dtype.element_ty))
+            if commit:
                 b_h = stepped
                 q0, q1, q2 = q1, q2, xq
                 k0, k1, k2 = k1, k2, xk
@@ -185,6 +191,7 @@ def flat_conv_history_kernel(
     stride_conv_time,
     stride_positions,
     STREAMS: tl.constexpr,
+    TEXT_AND_ALL: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Shift each stream's last three committed inputs into its history, after every read of it."""
@@ -206,7 +213,9 @@ def flat_conv_history_kernel(
     changed = fresh.to(tl.int32)
     for p in tl.range(start, end):
         meta = positions + p * stride_positions
-        if (tl.load(meta) == stream) & (tl.load(meta + 1) != 0):
+        pos_stream = tl.load(meta)
+        commit = tl.load(meta + 1) != 0
+        if commit & ((pos_stream == stream) | (TEXT_AND_ALL & (stream == 1) & (pos_stream == 0))):
             h0, h1 = h1, h2
             h2 = tl.load(x + p * stride_x + channel, mask=inside, other=0)
             changed = changed | 1
@@ -231,6 +240,7 @@ def flat_gdn(
     key_heads: int,
     key_dim: int,
     value_dim: int,
+    text_and_all: bool = False,
 ) -> Tensor:
     """Run each position of ``mixed_qkv`` ``(tokens, conv_dim)`` on its stream; returns its core outputs.
 
@@ -274,6 +284,7 @@ def flat_gdn(
         V=value_dim,
         BV=block_v,
         STREAMS=NUM_GDN_STREAMS,
+        TEXT_AND_ALL=text_and_all,
         num_warps=2,
         num_stages=1,
     )
@@ -289,6 +300,7 @@ def flat_gdn(
         *conv_state.stride(),
         positions.stride(0),
         STREAMS=NUM_GDN_STREAMS,
+        TEXT_AND_ALL=text_and_all,
         BLOCK=block,
         num_warps=4,
     )

@@ -26,6 +26,7 @@ class DuplexIOConfig(PretrainedConfig):
         silence_token_id: int,
         audio_adapter_config: dict[str, Any] | None = None,
         audio_attention_window_frames: int = 4_096,
+        gdn_routing: str = "text_and_audio",
         voice_prompt_max_frames: int = 125,
         default_system_prompt: str = "",
         head_dtype: str = "float32",
@@ -39,6 +40,7 @@ class DuplexIOConfig(PretrainedConfig):
         self.flowmap_config = dict(flowmap_config)
         self.audio_adapter_config = dict(audio_adapter_config or {})
         self.audio_attention_window_frames = audio_attention_window_frames
+        self.gdn_routing = gdn_routing
         self.voice_prompt_max_frames = voice_prompt_max_frames
         self.silence_token_id = silence_token_id
         self.default_system_prompt = default_system_prompt
@@ -87,6 +89,8 @@ class DuplexIOConfig(PretrainedConfig):
             raise ValueError("DuplexIO adapter hidden_size must be positive")
         if self.audio_attention_window_frames < 1:
             raise ValueError("DuplexIO audio attention window must be positive")
+        if self.gdn_routing not in ("text_and_audio", "text_and_all"):
+            raise ValueError(f"Unsupported gdn_routing: {self.gdn_routing!r}")
         if self.voice_prompt_max_frames < 1:
             raise ValueError("DuplexIO needs room for at least one voice-prompt frame")
         text_config = self.text_config

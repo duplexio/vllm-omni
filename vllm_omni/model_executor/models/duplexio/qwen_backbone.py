@@ -417,6 +417,8 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         )
         assert self.activation == "silu"
         self.step = step
+        hf_cfg = vllm_config.model_config.hf_config
+        self.text_and_all = getattr(hf_cfg, "gdn_routing", "text_and_audio") == "text_and_all"
         # The fused CUDA decode kernel knows one state per request, not per stream.
         self.enable_fused_gdn_decode = False
 
@@ -484,6 +486,7 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             key_heads=self.num_k_heads // self.tp_size,
             key_dim=self.head_k_dim,
             value_dim=self.head_v_dim,
+            text_and_all=self.text_and_all,
         )
 
 
