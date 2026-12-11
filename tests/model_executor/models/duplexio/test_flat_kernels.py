@@ -157,8 +157,8 @@ def test_flat_gdn_steps_streams_and_leaves_queries_uncommitted() -> None:
     key_heads, value_heads, key_dim, value_dim = 2, 4, 32, 32
     channels = 2 * key_heads * key_dim + value_heads * value_dim
     slots_total = 5
-    # Two requests: a prefill-like run of one stream with a query, and a decode frame.
-    streams = [0] * 9 + [2, 3, 0, 4, 5] + [1, 2, 3, 4, 5]
+    # Two requests: a prefill-like run of stream 0 + stream 2, and decode frames across streams 0, 1, 2.
+    streams = [0] * 7 + [2, 2] + [0, 0, 0, 1, 2] + [0, 0, 0, 1, 2]
     real = [1] * 9 + [0, 1, 1, 1, 1] + [0, 0, 1, 1, 1]
     tokens = len(streams)
     positions = torch.tensor(list(zip(streams, real, strict=True)), dtype=torch.int32)
