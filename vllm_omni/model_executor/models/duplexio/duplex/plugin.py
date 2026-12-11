@@ -177,15 +177,9 @@ class DuplexIODuplexPlugin(DuplexModelPlugin):
     ) -> DuplexAppendPlan:
         del sampling_params
         assert isinstance(payload, Mapping)
-        opening = payload.get("type") == OPEN_PAYLOAD["type"]
-        if opening != (seq <= 1):
-            raise ValueError("A DuplexIO stage request opens with exactly one opening append, before any audio")
-        pcm = (
-            b""
-            if opening
-            else decode_pcm_f32le_payload(
-                payload, sample_rate_hz=SAMPLE_RATE, exact_samples=FRAME_SIZE, model="DuplexIO"
-            )
+        opening = seq <= 1
+        pcm = decode_pcm_f32le_payload(
+            payload, sample_rate_hz=SAMPLE_RATE, exact_samples=FRAME_SIZE, model="DuplexIO"
         )
         results = self.data_plane.take_tool_results(request_id, runtime_config["duplexio_tool_results"])
         prompt_token_ids, fields = append_fields(
@@ -226,9 +220,9 @@ class DuplexIODuplexPlugin(DuplexModelPlugin):
         return None
 
     def session_open_payload(self, runtime_config: Mapping[str, object]) -> dict[str, object] | None:
-        """Every session opens with its prefix, which decides live row 0 before the user's first frame."""
+        """Sessions open on the first user-audio frame; no separate BOS append is needed."""
         del runtime_config
-        return dict(OPEN_PAYLOAD)
+        return None
 
     # ---- session policy ----
 

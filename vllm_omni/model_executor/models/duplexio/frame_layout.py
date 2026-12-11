@@ -35,16 +35,14 @@ TEXT_STREAM_NAMES = ("system", "user", "agent", "tool_call")
 NUM_TEXT_STREAMS = len(TEXT_STREAM_NAMES)
 SYSTEM, USER, AGENT, TOOL_CALL = range(NUM_TEXT_STREAMS)
 
-# Slots: a token's slot is its stream; then the audio cells, the BOS frame's
-# audio cells and one query per stream. ``flat_cell_emb`` is indexed by slot.
+# Slots: a token's slot is its stream; then the audio cells and one query per
+# stream. ``query_emb`` is indexed by stream (0..NUM_TEXT_STREAMS-1).
 USER_AUDIO_SLOT = NUM_TEXT_STREAMS
 AGENT_AUDIO_SLOT = NUM_TEXT_STREAMS + 1
-BOS_USER_AUDIO_SLOT = NUM_TEXT_STREAMS + 2
-BOS_AGENT_AUDIO_SLOT = NUM_TEXT_STREAMS + 3
-QUERY_SLOT_OFFSET = NUM_TEXT_STREAMS + 4
+QUERY_SLOT_OFFSET = NUM_TEXT_STREAMS + 2
 SLOT_COUNT = QUERY_SLOT_OFFSET + NUM_TEXT_STREAMS
 
-# 2-stream GatedDeltaNet: stream 0 for text (no audio washout), stream 1 for audio/BOS.
+# 2-stream GatedDeltaNet: stream 0 for text (no audio washout), stream 1 for audio.
 GDN_TEXT_STREAM, GDN_AUDIO_STREAM = 0, 1
 NUM_GDN_STREAMS = 2
 
