@@ -65,7 +65,6 @@ from vllm_omni.model_executor.models.duplexio.frame_layout import (
     FRAME_SIZE,
     QUERY_SLOT_OFFSET,
     SAMPLE_RATE,
-    SLOT_COUNT,
     TEXT_STREAM_NAMES,
     TOOL_CALL,
     TOOL_CELL_INDEX,
@@ -715,7 +714,11 @@ class DuplexIOForConditionalGeneration(
         silence = self.silence_token_id
         for frame in frames:
             if frame.kind == FrameKind.LIVE:
-                tokens = (silence, silence, silence) if len(state.frames) > 1 and item.given is None else self.live_tokens(state, item.given)
+                tokens = (
+                    (silence, silence, silence)
+                    if len(state.frames) > 1 and item.given is None
+                    else self.live_tokens(state, item.given)
+                )
                 self.record_recent_words(state, tokens)
                 live = {
                     stream: token

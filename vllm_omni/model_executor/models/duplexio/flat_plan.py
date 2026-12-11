@@ -27,7 +27,8 @@ from enum import IntEnum
 from vllm_omni.model_executor.models.duplexio.frame_layout import (
     AGENT,
     FRAME_POSITIONS,
-    GDN_AUDIO_STREAM,
+    GDN_AGENT_AUDIO_STREAM,
+    GDN_USER_AUDIO_STREAM,
     SYSTEM,
     TOOL_CALL,
     USER,
@@ -198,7 +199,9 @@ class FramePlanner:
                         value,
                         rope=cursor.row,
                         audio_rope=a_rope,
-                        text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM)
+                        text_rope=t_rope,
+                        gdn_stream=GDN_AGENT_AUDIO_STREAM,
+                    )
                 else:
                     cursor.text_pos += 1
                     a_rope = cursor.audio_pos if rubato else cursor.row
@@ -268,7 +271,13 @@ class FramePlanner:
                 )
         positions.append(
             self.real(
-                Position(Embed.USER_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
+                Position(
+                    Embed.USER_AUDIO,
+                    rope=row,
+                    audio_rope=a_rope,
+                    text_rope=t_rope,
+                    gdn_stream=GDN_USER_AUDIO_STREAM,
+                ),
                 clock,
                 Region.RING,
             )
@@ -276,7 +285,12 @@ class FramePlanner:
         positions.append(
             self.real(
                 Position(
-                    Embed.AGENT_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
+                    Embed.AGENT_AUDIO,
+                    rope=row,
+                    audio_rope=a_rope,
+                    text_rope=t_rope,
+                    gdn_stream=GDN_AGENT_AUDIO_STREAM,
+                ),
                 clock,
                 Region.RING,
             )

@@ -42,9 +42,10 @@ AGENT_AUDIO_SLOT = NUM_TEXT_STREAMS + 1
 QUERY_SLOT_OFFSET = NUM_TEXT_STREAMS + 2
 SLOT_COUNT = QUERY_SLOT_OFFSET + NUM_TEXT_STREAMS
 
-# 2-stream GatedDeltaNet: stream 0 for text (no audio washout), stream 1 for audio.
-GDN_TEXT_STREAM, GDN_AUDIO_STREAM = 0, 1
-NUM_GDN_STREAMS = 2
+# 3-stream GatedDeltaNet: stream 0 for text (sys, user, agent, tool_call + queries),
+# stream 1 for user audio, stream 2 for agent audio + voice prompt.
+GDN_TEXT_STREAM, GDN_USER_AUDIO_STREAM, GDN_AGENT_AUDIO_STREAM = 0, 1, 2
+NUM_GDN_STREAMS = 3
 
 # One frame: [user token or no-op, agent token or query, tool token or query, U, A].
 FRAME_POSITIONS = 5
