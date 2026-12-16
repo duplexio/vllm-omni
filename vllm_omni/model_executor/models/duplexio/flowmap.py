@@ -85,18 +85,28 @@ class FlowMap(nn.Module):
         num_res_blocks: int,
         *,
         inference_steps: int = 1,
-        use_prev_latent: bool = False,
+        prev_latent_window: int = 0,
+        prev_latent_hidden_dim: int = 0,
     ) -> None:
         super().__init__()
         self.inference_steps = inference_steps
-        self.use_prev_latent = use_prev_latent
+        self.prev_latent_window = prev_latent_window
+        self.prev_latent_hidden_dim = prev_latent_hidden_dim
         self.input_projection = nn.Linear(in_channels, model_channels)
         self.start_time_embedding = TimestepEmbedder(model_channels)
         self.target_time_embedding = TimestepEmbedder(model_channels)
         self.conditioning_embedding = nn.Linear(cond_channels, model_channels)
-        self.prev_latent_embedding: nn.Linear | None = (
-            nn.Linear(in_channels, model_channels) if use_prev_latent else None
-        )
+        prev_in = in_channels * prev_latent_window
+        if prev_latent_window <= 0:
+            self.prev_latent_embedding: nn.Module | None = None
+        elif prev_latent_hidden_dim > 0:
+            self.prev_latent_embedding = nn.Sequential(
+                nn.Linear(prev_in, prev_latent_hidden_dim),
+                nn.SiLU(),
+                nn.Linear(prev_latent_hidden_dim, model_channels),
+            )
+        else:
+            self.prev_latent_embedding = nn.Linear(prev_in, model_channels)
         self.blocks = nn.ModuleList([AdaLNResBlock(model_channels) for _ in range(num_res_blocks)])
         self.final_layer = FinalLayer(model_channels, in_channels)
         # vLLM constructs the backbone under a BF16 default; FlowMap parameters
@@ -115,7 +125,7 @@ class FlowMap(nn.Module):
             cond
         )
         if self.prev_latent_embedding is not None:
-            assert prev_latent is not None, "prev_latent is required when use_prev_latent=True"
+            assert prev_latent is not None, "prev_latent is required when prev_latent_window > 0"
             modulation = modulation + self.prev_latent_embedding(prev_latent)
         hidden = self.input_projection(x)
         for block in self.blocks:
