@@ -34,6 +34,9 @@
   const textRepetitionPenalty = document.getElementById('text-repetition-penalty');
   const textRepetitionWindow = document.getElementById('text-repetition-window');
   const audioTemperature = document.getElementById('audio-temperature');
+  const audioTextGuidance = document.getElementById('audio-text-guidance');
+  const audioVoiceGuidance = document.getElementById('audio-voice-guidance');
+  const audioGuidanceRescale = document.getElementById('audio-guidance-rescale');
   const agentEmitTemperature = document.getElementById('agent-emit-temperature');
   const toolPicker = document.getElementById('tool-picker');
   const statusElement = document.getElementById('status');
@@ -259,6 +262,9 @@
     textRepetitionPenalty.value = floatValue(text.repetition_penalty);
     textRepetitionWindow.value = text.repetition_window ?? '';
     audioTemperature.value = floatValue(audio.temperature);
+    if (audioTextGuidance) audioTextGuidance.value = floatValue(audio.text_guidance);
+    if (audioVoiceGuidance) audioVoiceGuidance.value = floatValue(audio.voice_guidance);
+    if (audioGuidanceRescale) audioGuidanceRescale.value = floatValue(audio.guidance_rescale);
     agentEmitTemperature.value = floatValue(emit.temperature);
   }
 
@@ -287,6 +293,15 @@
     }
     const audioTemperatureValue = samplingNumber(audioTemperature);
     if (audioTemperatureValue !== null) audio.temperature = audioTemperatureValue;
+    for (const [name, input] of [
+      ['text_guidance', audioTextGuidance],
+      ['voice_guidance', audioVoiceGuidance],
+      ['guidance_rescale', audioGuidanceRescale],
+    ]) {
+      if (!input) continue;
+      const value = samplingNumber(input);
+      if (value !== null) audio[name] = value;
+    }
     const emitTemperature = samplingNumber(agentEmitTemperature);
     return {
       agent: {
