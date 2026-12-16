@@ -59,6 +59,13 @@ def test_frame_planner_cfg_branches_preserve_frame_parity_and_isolation() -> Non
     assert c1.persistent_keys == 7 + 3 + 2  # AGENT token hidden
     assert c2.persistent_keys == 3 + 2      # prompt & AGENT token hidden
 
+    # RUBATO parity (duplexio.decode.Decoder.live_row): agent-only live tokens still advance text_pos on hidden branches.
+    agent_only = append_frames(prompt_rows=0, system_token_ids=(), tool_token_ids=(), opening=False)[0]
+    p0.plan(agent_only, {AGENT: 123})
+    p1.plan(agent_only, {AGENT: 123})
+    p2.plan(agent_only, {AGENT: 123})
+    assert c0.text_pos == c1.text_pos == c2.text_pos == 3 + 2
+
 
 def test_kv_layout_and_gdn_shapes_scale_with_cfg_branches() -> None:
     """KV block reservation and GDN cache slots scale strictly by cfg_branches with disjoint branch indexing."""

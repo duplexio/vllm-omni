@@ -249,7 +249,8 @@ class FramePlanner:
             else live_tokens
         )
         cursor.audio_pos += 1
-        if visible_tokens:
+        # Match duplexio.decode.Decoder.live_row: text_pos advances whenever any live token is present.
+        if live_tokens:
             cursor.text_pos += 1
         a_rope = cursor.audio_pos if rubato else row
         t_rope = cursor.text_pos if rubato else row
