@@ -85,36 +85,62 @@ class FlowMap(nn.Module):
         num_res_blocks: int,
         *,
         inference_steps: int = 1,
+        use_prev_latent: bool = False,
     ) -> None:
         super().__init__()
         self.inference_steps = inference_steps
+        self.use_prev_latent = use_prev_latent
         self.input_projection = nn.Linear(in_channels, model_channels)
         self.start_time_embedding = TimestepEmbedder(model_channels)
         self.target_time_embedding = TimestepEmbedder(model_channels)
         self.conditioning_embedding = nn.Linear(cond_channels, model_channels)
+        self.prev_latent_embedding: nn.Linear | None = (
+            nn.Linear(in_channels, model_channels) if use_prev_latent else None
+        )
         self.blocks = nn.ModuleList([AdaLNResBlock(model_channels) for _ in range(num_res_blocks)])
         self.final_layer = FinalLayer(model_channels, in_channels)
         # vLLM constructs the backbone under a BF16 default; FlowMap parameters
         # and integration stay FP32, and its linears follow the ambient autocast.
         self.float()
 
-    def forward(self, x: Tensor, cond: Tensor, s: Tensor, t: Tensor) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        cond: Tensor,
+        s: Tensor,
+        t: Tensor,
+        prev_latent: Tensor | None = None,
+    ) -> Tensor:
         modulation = (self.start_time_embedding(s) + self.target_time_embedding(t)) / 2 + self.conditioning_embedding(
             cond
         )
+        if self.prev_latent_embedding is not None:
+            assert prev_latent is not None, "prev_latent is required when use_prev_latent=True"
+            modulation = modulation + self.prev_latent_embedding(prev_latent)
         hidden = self.input_projection(x)
         for block in self.blocks:
             hidden = block(hidden, modulation)
         return self.final_layer(hidden, modulation)
 
-    def sample(self, conditioning: Tensor, noise: Tensor, temperature: Tensor) -> Tensor:
+    def sample(
+        self,
+        conditioning: Tensor,
+        noise: Tensor,
+        temperature: Tensor,
+        prev_latent: Tensor | None = None,
+    ) -> Tensor:
         """Integrate from noise (time zero) to a normalized latent (time one).
 
         ``temperature`` holds one value per row: the variance of its noise.
         """
+        prev = (
+            prev_latent.to(device=conditioning.device, dtype=conditioning.dtype)
+            if prev_latent is not None
+            else None
+        )
         current = temperature.sqrt().unsqueeze(-1) * noise
         for step in range(self.inference_steps):
             s = conditioning.new_full(conditioning.shape[:-1], step / self.inference_steps)
             t = conditioning.new_full(conditioning.shape[:-1], (step + 1) / self.inference_steps)
-            current = current + self(current, conditioning, s, t) / self.inference_steps
+            current = current + self(current, conditioning, s, t, prev) / self.inference_steps
         return current
