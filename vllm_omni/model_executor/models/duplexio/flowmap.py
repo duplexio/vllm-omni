@@ -143,11 +143,7 @@ class FlowMap(nn.Module):
 
         ``temperature`` holds one value per row: the variance of its noise.
         """
-        prev = (
-            prev_latent.to(device=conditioning.device, dtype=conditioning.dtype)
-            if prev_latent is not None
-            else None
-        )
+        prev = prev_latent.to(device=conditioning.device, dtype=conditioning.dtype) if prev_latent is not None else None
         current = temperature.sqrt().unsqueeze(-1) * noise
         for step in range(self.inference_steps):
             s = conditioning.new_full(conditioning.shape[:-1], step / self.inference_steps)

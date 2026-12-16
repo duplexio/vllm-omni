@@ -1180,9 +1180,7 @@ class DuplexIOForConditionalGeneration(
             rows = torch.stack([hidden_states[end - FRAME_POSITIONS : end] for end in ends])
         working_states = [infos[index]["duplexio_working_state"] for index in indices]
         if self.prev_latent_window > 0:
-            prev_latents = torch.stack(
-                [torch.cat(state.prev_latent_ring, dim=-1).float() for state in working_states]
-            )
+            prev_latents = torch.stack([torch.cat(state.prev_latent_ring, dim=-1).float() for state in working_states])
         else:
             prev_latents = rows.new_zeros(len(working_states), LATENT_DIM, dtype=torch.float32)
         inputs = self.sampling_inputs(working_states, rows.device)
@@ -1459,9 +1457,7 @@ class DuplexIOForConditionalGeneration(
             voice_prompt=samples.to(device, non_blocking=True),
             system_token_ids=tuple(runtime_config["duplexio_system_token_ids"]),
             sampling=self.resolve_sampling(runtime_config["duplexio_sampling"]),
-            prev_latent_ring=tuple(
-                self.initial_agent_latents(1)[0] for _ in range(self.prev_latent_window)
-            ),
+            prev_latent_ring=tuple(self.initial_agent_latents(1)[0] for _ in range(self.prev_latent_window)),
             tool_call_constraint=self.tool_call_compiler.new_state(
                 runtime_config["duplexio_tools"],
                 runtime_config["duplexio_tool_choice"],
