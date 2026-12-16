@@ -101,7 +101,7 @@ class FlatStep:
         self.reset()
 
     def install(self, positions: Tensor, requests: Tensor) -> None:
-        """``positions`` ``(tokens, STEP_COLUMNS)`` and ``requests`` ``([cfg_branches,] requests, GDN_REQUEST_COLUMNS)`` int32."""
+        """Install ``positions`` ``(tokens, STEP_COLUMNS)`` and ``requests`` ``([K,] reqs, GDN_REQUEST_COLUMNS)``."""
         tokens = positions.shape[0]
         self.positions[:tokens].copy_(positions)
         self.rope[:tokens, 0].copy_(positions[:, ROPE_AUDIO])

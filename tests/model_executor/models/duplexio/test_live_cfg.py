@@ -14,7 +14,13 @@ from vllm_omni.model_executor.models.duplexio.flat_plan import (
     FramePlanner,
     append_frames,
 )
-from vllm_omni.model_executor.models.duplexio.frame_layout import AGENT, FRAME_POSITIONS, NUM_GDN_STREAMS, TOOL_CALL, USER
+from vllm_omni.model_executor.models.duplexio.frame_layout import (
+    AGENT,
+    FRAME_POSITIONS,
+    NUM_GDN_STREAMS,
+    TOOL_CALL,
+    USER,
+)
 from vllm_omni.model_executor.models.duplexio.kv_reclamation import DuplexIOKVLayout
 from vllm_omni.model_executor.models.duplexio.sampling_config import (
     SamplingConfig,
@@ -32,7 +38,9 @@ def test_frame_planner_cfg_branches_preserve_frame_parity_and_isolation() -> Non
     c0, c1, c2 = Cursor(), Cursor(), Cursor()
     p0 = FramePlanner(c0, audio_window_frames=16, max_persistent_keys=1024)
     p1 = FramePlanner(c1, audio_window_frames=16, max_persistent_keys=1024, hide_agent_text=True)
-    p2 = FramePlanner(c2, audio_window_frames=16, max_persistent_keys=1024, hide_agent_text=True, skip_voice_prompt=True)
+    p2 = FramePlanner(
+        c2, audio_window_frames=16, max_persistent_keys=1024, hide_agent_text=True, skip_voice_prompt=True
+    )
 
     for frame in opening:
         args = (frame, live_tokens) if frame.kind == FrameKind.LIVE else (frame,)
@@ -57,7 +65,7 @@ def test_frame_planner_cfg_branches_preserve_frame_parity_and_isolation() -> Non
     assert c2.row == 3 + 1
     assert c0.persistent_keys == 7 + 3 + 3  # 7 prompt + 3 system + 3 live tokens
     assert c1.persistent_keys == 7 + 3 + 2  # AGENT token hidden
-    assert c2.persistent_keys == 3 + 2      # prompt & AGENT token hidden
+    assert c2.persistent_keys == 3 + 2  # prompt & AGENT token hidden
 
     # RUBATO parity (duplexio.decode.Decoder.live_row): agent-only live tokens still advance text_pos on hidden branches.
     agent_only = append_frames(prompt_rows=0, system_token_ids=(), tool_token_ids=(), opening=False)[0]
@@ -189,7 +197,9 @@ def test_cfg_config_validation() -> None:
     with pytest.raises(ValueError, match="duplexio_cfg_branches"):
         cfg_branches_from_additional_config({"duplexio_cfg_branches": 4})
 
-    cfg = SamplingConfig.model_validate({"audio": {"text_guidance": 1.5, "voice_guidance": 1.5, "guidance_rescale": 0.7}})
+    cfg = SamplingConfig.model_validate(
+        {"audio": {"text_guidance": 1.5, "voice_guidance": 1.5, "guidance_rescale": 0.7}}
+    )
     assert cfg.audio.text_guidance == 1.5
     assert cfg.audio.voice_guidance == 1.5
     assert cfg.audio.guidance_rescale == 0.7

@@ -380,12 +380,16 @@ class DuplexIOForConditionalGeneration(
             max_extra = (self.cfg_branches - 1) * vllm_config.scheduler_config.max_num_batched_tokens
             self.register_buffer(
                 "_cfg_embeds",
-                torch.zeros(max_extra, hidden_size, dtype=vllm_config.model_config.dtype, device=self.channel_emb.device),
+                torch.zeros(
+                    max_extra, hidden_size, dtype=vllm_config.model_config.dtype, device=self.channel_emb.device
+                ),
                 persistent=False,
             )
             self.register_buffer(
                 "_cfg_hidden",
-                torch.zeros(max_extra, hidden_size, dtype=vllm_config.model_config.dtype, device=self.channel_emb.device),
+                torch.zeros(
+                    max_extra, hidden_size, dtype=vllm_config.model_config.dtype, device=self.channel_emb.device
+                ),
                 persistent=False,
             )
         adapter_hidden_size = config.audio_adapter_config.get("hidden_size") or hidden_size
