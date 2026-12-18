@@ -31,6 +31,7 @@ class DuplexIOConfig(PretrainedConfig):
         head_dtype: str = "float32",
         sequence_layout: str = "grid",
         duplexio_export_version: int = 0,
+        mot_config: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
         self.text_config = _text_config(text_config)
@@ -44,6 +45,7 @@ class DuplexIOConfig(PretrainedConfig):
         self.default_system_prompt = default_system_prompt
         self.sequence_layout = sequence_layout
         self.duplexio_export_version = duplexio_export_version
+        self.mot_config = dict(mot_config) if mot_config is not None else None
         self.validate()
 
     @property
@@ -93,6 +95,13 @@ class DuplexIOConfig(PretrainedConfig):
         if text_config.model_type != "qwen3_5_text":
             raise ValueError("DuplexIO requires a dense qwen3_5_text backbone")
         layer_types = text_config.layer_types
+        if self.mot_config is not None:
+            if self.mot_config.get("user_expert", True):
+                raise ValueError("vLLM DuplexIO MoT serving requires Agent-Only MoT (user_expert=False)")
+            for k in ("audio_width", "audio_mlp_width", "audio_gdn_heads"):
+                v = self.mot_config.get(k)
+                if not isinstance(v, int) or v < 1:
+                    raise ValueError(f"mot_config.{k} must be a positive int, got {v!r}")
         if len(layer_types) != text_config.num_hidden_layers or set(layer_types) != {
             "full_attention",
             "linear_attention",

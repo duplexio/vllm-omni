@@ -89,11 +89,15 @@ def flat_gdn_kernel(
     V: tl.constexpr,
     BV: tl.constexpr,
     STREAMS: tl.constexpr,
+    STREAM_OFFSET: tl.constexpr,
+    CACHE_STREAM_OFFSET: tl.constexpr,
 ):
     """One (request, stream, value head, value tile): step the stream's positions in order."""
     i_v, i_segment = tl.program_id(0), tl.program_id(1)
     segment, i_hv = i_segment // HV, i_segment % HV
-    request, stream = segment // STREAMS, segment % STREAMS
+    request, local_s = segment // STREAMS, segment % STREAMS
+    stream = STREAM_OFFSET + local_s
+    cache_s = CACHE_STREAM_OFFSET + local_s
     i_h = i_hv // (HV // H)
     start = tl.load(requests + request * 4)
     end = tl.load(requests + request * 4 + 1)
@@ -109,7 +113,7 @@ def flat_gdn_kernel(
     k_channel = H * K + i_h * K + o_k
     v_channel = 2 * H * K + i_hv * V + o_v
 
-    history = conv_state + slot * stride_conv_slot + stream * 3 * stride_conv_time
+    history = conv_state + slot * stride_conv_slot + cache_s * 3 * stride_conv_time
     keep = ~fresh
     q0 = tl.load(history + q_channel * stride_conv_channel, mask=keep, other=0).to(tl.float32)
     q1 = tl.load(history + q_channel * stride_conv_channel + stride_conv_time, mask=keep, other=0).to(tl.float32)
@@ -137,7 +141,7 @@ def flat_gdn_kernel(
     wv2 = tl.load(wv + 2).to(tl.float32)
     wv3 = tl.load(wv + 3).to(tl.float32)
 
-    p_h = recurrent_state + slot * stride_state_slot + ((stream * HV + i_hv) * K + o_k[:, None]) * V + o_v[None, :]
+    p_h = recurrent_state + slot * stride_state_slot + ((cache_s * HV + i_hv) * K + o_k[:, None]) * V + o_v[None, :]
     b_h = tl.load(p_h, mask=keep, other=0).to(tl.float32)
     # A fresh slot writes every stream, so streams it does not step start from zero later.
     committed = fresh.to(tl.int32)
@@ -187,11 +191,15 @@ def flat_conv_history_kernel(
     stride_conv_time,
     stride_positions,
     STREAMS: tl.constexpr,
+    STREAM_OFFSET: tl.constexpr,
+    CACHE_STREAM_OFFSET: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Shift each stream's last three committed inputs into its history, after every read of it."""
     segment, block = tl.program_id(0), tl.program_id(1)
-    request, stream = segment // STREAMS, segment % STREAMS
+    request, local_s = segment // STREAMS, segment % STREAMS
+    stream = STREAM_OFFSET + local_s
+    cache_s = CACHE_STREAM_OFFSET + local_s
     start = tl.load(requests + request * 4)
     end = tl.load(requests + request * 4 + 1)
     slot = tl.load(slots + tl.load(requests + request * 4 + 2)).to(tl.int64)
@@ -200,7 +208,7 @@ def flat_conv_history_kernel(
     slot = tl.maximum(slot, 0)
     channel = block * BLOCK + tl.arange(0, BLOCK)
     inside = channel < channels
-    history = conv_state + slot * stride_conv_slot + channel * stride_conv_channel + stream * 3 * stride_conv_time
+    history = conv_state + slot * stride_conv_slot + channel * stride_conv_channel + cache_s * 3 * stride_conv_time
     keep = inside & ~fresh
     h0 = tl.load(history, mask=keep, other=0)
     h1 = tl.load(history + stride_conv_time, mask=keep, other=0)
@@ -233,6 +241,9 @@ def flat_gdn(
     key_heads: int,
     key_dim: int,
     value_dim: int,
+    stream_offset: int = 0,
+    num_active_streams: int = NUM_GDN_STREAMS,
+    cache_stream_offset: int | None = None,
 ) -> Tensor:
     """Run each position of ``mixed_qkv`` ``(tokens, conv_dim)`` on its stream; returns its core outputs.
 
@@ -248,10 +259,13 @@ def flat_gdn(
     value_heads = g.shape[1]
     assert weight.shape == (channels, 4) and weight.stride(1) == 1
     assert mixed_qkv.stride(1) == 1 and g.is_contiguous() and beta.is_contiguous()
-    assert recurrent_state.shape[1:] == (NUM_GDN_STREAMS * value_heads, key_dim, value_dim)
+    if cache_stream_offset is None:
+        cache_stream_offset = stream_offset
+    assert recurrent_state.shape[1] >= (cache_stream_offset + num_active_streams) * value_heads
+    assert recurrent_state.shape[2:] == (key_dim, value_dim)
     assert recurrent_state.stride()[1:] == (key_dim * value_dim, value_dim, 1)
     output = torch.zeros((tokens, value_heads, value_dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
-    segments = num_requests * NUM_GDN_STREAMS
+    segments = num_requests * num_active_streams
     block_v = min(32, triton.next_power_of_2(value_dim))
     flat_gdn_kernel[(triton.cdiv(value_dim, block_v), segments * value_heads)](
         mixed_qkv,
@@ -275,7 +289,9 @@ def flat_gdn(
         K=key_dim,
         V=value_dim,
         BV=block_v,
-        STREAMS=NUM_GDN_STREAMS,
+        STREAMS=num_active_streams,
+        STREAM_OFFSET=stream_offset,
+        CACHE_STREAM_OFFSET=cache_stream_offset,
         num_warps=2,
         num_stages=1,
     )
@@ -290,7 +306,9 @@ def flat_gdn(
         mixed_qkv.stride(0),
         *conv_state.stride(),
         positions.stride(0),
-        STREAMS=NUM_GDN_STREAMS,
+        STREAMS=num_active_streams,
+        STREAM_OFFSET=stream_offset,
+        CACHE_STREAM_OFFSET=cache_stream_offset,
         BLOCK=block,
         num_warps=4,
     )

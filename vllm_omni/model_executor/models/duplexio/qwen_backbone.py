@@ -416,6 +416,32 @@ class DuplexIOQwenAttention(nn.Module):
         output, _ = self.o_proj(attended * gate.sigmoid())
         return output
 
+    def forward_mot(
+        self,
+        positions: Tensor,
+        h_text: Tensor,
+        h_agent: Tensor,
+        agent_attn: DuplexIOAgentAttention,
+        is_agent: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        qkv, _ = self.qkv_proj(h_text)
+        q_gate, key_t, val_t = qkv.split([self.q_size * 2, self.kv_size, self.kv_size], dim=-1)
+        query_t, gate_t = torch.chunk(q_gate.view(-1, self.num_heads, 2 * self.head_dim), 2, dim=-1)
+        query_t = self.q_norm(query_t).reshape(-1, self.q_size)
+        gate_t = gate_t.reshape(-1, self.q_size)
+        key_t = self.k_norm(key_t.view(-1, self.num_kv_heads, self.head_dim)).reshape(-1, self.kv_size)
+
+        query_a, key_a, val_a, gate_a = agent_attn.project(h_agent)
+        mask = is_agent.unsqueeze(-1)
+        query = torch.where(mask, query_a, query_t)
+        key = torch.where(mask, key_a, key_t)
+        value = torch.where(mask, val_a, val_t)
+        query, key = self.rotary_emb(positions, query, key)
+        attended = self.attn(query, key, value)
+        out_t, _ = self.o_proj(attended * gate_t.sigmoid())
+        out_a = agent_attn.o_proj(attended * gate_a.sigmoid())
+        return out_t, out_a
+
 
 class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
     """Qwen GDN whose positions each step their own stream (``stream_gdn.flat_gdn``)."""
@@ -512,6 +538,7 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 key_heads=self.num_k_heads // self.tp_size,
                 key_dim=self.head_k_dim,
                 value_dim=self.head_v_dim,
+                num_active_streams=2 if self.prefix in _AGENT_GDN_REGISTRY else NUM_GDN_STREAMS,
             )
             return
         conv_cols = (self.conv_kernel_size - 1) * NUM_GDN_STREAMS
@@ -533,7 +560,239 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 key_heads=self.num_k_heads // self.tp_size,
                 key_dim=self.head_k_dim,
                 value_dim=self.head_v_dim,
+                num_active_streams=2 if self.prefix in _AGENT_GDN_REGISTRY else NUM_GDN_STREAMS,
             )
+
+
+_AGENT_GDN_REGISTRY: dict[str, tuple[DuplexIOAgentGDN, DuplexIOQwenGatedDeltaNetAttention]] = {}
+
+
+@torch.library.custom_op("duplexio_mot::agent_gdn_core", mutates_args=("output",))
+def _agent_gdn_core_op(
+    mixed_qkv: Tensor,
+    b: Tensor,
+    a: Tensor,
+    output: Tensor,
+    parent_prefix: str,
+) -> None:
+    agent_gdn, parent = _AGENT_GDN_REGISTRY[parent_prefix]
+    agent_gdn._run_core_impl(mixed_qkv, b, a, output, parent)
+
+
+@_agent_gdn_core_op.register_fake
+def _agent_gdn_core_fake(
+    mixed_qkv: Tensor,
+    b: Tensor,
+    a: Tensor,
+    output: Tensor,
+    parent_prefix: str,
+) -> None:
+    return None
+
+
+class DuplexIOAgentRMSNormGated(nn.Module):
+    """Matches Qwen3_5RMSNormGated exactly (direct weight multiply, NOT 1+weight)."""
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.eps = eps
+
+    def forward(self, hidden_states: Tensor, gate: Tensor) -> Tensor:
+        input_dtype = hidden_states.dtype
+        x = hidden_states.to(torch.float32)
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        x = self.weight * x.to(input_dtype)
+        return (x * torch.nn.functional.silu(gate.to(torch.float32))).to(input_dtype)
+
+
+class DuplexIOAgentGDN(nn.Module):
+    """Narrow AGENT_AUDIO GDN expert reusing stream-2 slice of parent layer's GDN cache."""
+
+    def __init__(self, config: Any, mot_config: dict[str, Any]) -> None:
+        super().__init__()
+        w = int(mot_config["audio_width"])
+        h = int(mot_config["audio_gdn_heads"])
+        self.num_k_heads = h
+        self.num_v_heads = h
+        self.head_k_dim = int(config.linear_key_head_dim)
+        self.head_v_dim = int(config.linear_value_head_dim)
+        self.key_dim = h * self.head_k_dim
+        self.value_dim = h * self.head_v_dim
+        self.conv_dim = 2 * self.key_dim + self.value_dim
+        self.conv_kernel_size = int(config.linear_conv_kernel_dim)
+        self.in_proj_qkv = nn.Linear(w, self.conv_dim, bias=False)
+        self.in_proj_z = nn.Linear(w, self.value_dim, bias=False)
+        self.in_proj_b = nn.Linear(w, h, bias=False)
+        self.in_proj_a = nn.Linear(w, h, bias=False)
+        self.conv1d = nn.Conv1d(
+            self.conv_dim,
+            self.conv_dim,
+            kernel_size=self.conv_kernel_size,
+            groups=self.conv_dim,
+            bias=False,
+            padding=self.conv_kernel_size - 1,
+        )
+        self.A_log = nn.Parameter(torch.empty(h, dtype=torch.float32))
+        self.dt_bias = nn.Parameter(torch.ones(h, dtype=torch.float32))
+        self.norm = DuplexIOAgentRMSNormGated(self.head_v_dim, eps=config.rms_norm_eps)
+        self.out_proj = nn.Linear(self.value_dim, w, bias=False)
+
+    def _run_core_impl(
+        self,
+        mixed_qkv: Tensor,
+        b: Tensor,
+        a: Tensor,
+        output: Tensor,
+        parent: DuplexIOQwenGatedDeltaNetAttention,
+    ) -> None:
+        tokens = mixed_qkv.shape[0]
+        cfg_branches = parent.step.cfg_branches
+        active = parent.step.active_branch
+        branches = (active,) if active is not None else tuple(range(cfg_branches))
+        branch_tokens = tokens if active is not None else tokens // cfg_branches
+        metadata = get_forward_context().attn_metadata
+        if metadata is None:
+            slots = torch.zeros(1, device=mixed_qkv.device, dtype=torch.int32)
+            cache = tuple(
+                torch.zeros((1, *shape), device=mixed_qkv.device, dtype=dtype)
+                for shape, dtype in zip(parent.get_state_shape(), parent.get_state_dtype(), strict=True)
+            )
+            requests = torch.tensor(
+                [[[0, branch_tokens, 0, 1]]] * cfg_branches, device=mixed_qkv.device, dtype=torch.int32
+            )
+            num_requests = 1
+        else:
+            assert isinstance(metadata, dict)
+            gdn_metadata = metadata[parent.prefix]
+            assert isinstance(gdn_metadata, DuplexIOGDNMetadata)
+            slots = gdn_metadata.state_indices
+            cache = parent.kv_cache
+            num_requests = parent.step.request_count(branch_tokens)
+            requests = parent.step.requests[:, :num_requests]
+
+        conv_state, recurrent_state = cache
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
+        full_hv = parent.num_v_heads // parent.tp_size
+        g, beta = gdn_gates(a[:tokens], b[:tokens], self.A_log, self.dt_bias)
+        w = self.conv1d.weight.squeeze(1).contiguous()
+        conv_cols = (parent.conv_kernel_size - 1) * NUM_GDN_STREAMS
+        rec_heads = NUM_GDN_STREAMS * full_hv
+        for idx, branch in enumerate(branches):
+            sl = slice(idx * branch_tokens, (idx + 1) * branch_tokens)
+            pos_sl = slice(branch * branch_tokens, (branch + 1) * branch_tokens)
+            agent_conv = conv_state[:, : self.conv_dim, branch * conv_cols + 6 : branch * conv_cols + 9]
+            agent_rec = recurrent_state[
+                :, branch * rec_heads + 2 * full_hv : branch * rec_heads + 2 * full_hv + self.num_v_heads, :, :
+            ]
+            output[sl].copy_(
+                flat_gdn(
+                    mixed_qkv[sl].contiguous(),
+                    w,
+                    g[sl].contiguous(),
+                    beta[sl].contiguous(),
+                    agent_conv,
+                    agent_rec,
+                    slots,
+                    parent.step.positions[pos_sl, GDN],
+                    requests[branch],
+                    num_requests,
+                    key_heads=self.num_k_heads,
+                    key_dim=self.head_k_dim,
+                    value_dim=self.head_v_dim,
+                    stream_offset=2,
+                    num_active_streams=1,
+                    cache_stream_offset=0,
+                )
+            )
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        parent: DuplexIOQwenGatedDeltaNetAttention,
+    ) -> Tensor:
+        tokens = hidden_states.shape[0]
+        mixed_qkv = self.in_proj_qkv(hidden_states).contiguous()
+        z = self.in_proj_z(hidden_states)
+        b = self.in_proj_b(hidden_states).contiguous()
+        a = self.in_proj_a(hidden_states).contiguous()
+        core = torch.empty((tokens, self.num_v_heads, self.head_v_dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
+        torch.ops.duplexio_mot.agent_gdn_core(mixed_qkv, b, a, core, parent.prefix)
+        normed = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
+        return self.out_proj(normed.reshape(tokens, self.value_dim))
+
+
+class DuplexIOAgentAttention(nn.Module):
+    """Narrow AGENT_AUDIO projections sharing full attention KV cache with Qwen text."""
+
+    def __init__(self, config: Any, mot_config: dict[str, Any]) -> None:
+        super().__init__()
+        w = int(mot_config["audio_width"])
+        self.num_heads = int(config.num_attention_heads)
+        self.num_kv_heads = int(config.num_key_value_heads)
+        self.head_dim = int(getattr(config, "head_dim", config.hidden_size // self.num_heads))
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_kv_heads * self.head_dim
+        self.q_proj = nn.Linear(w, self.q_size * 2, bias=False)
+        self.k_proj = nn.Linear(w, self.kv_size, bias=False)
+        self.v_proj = nn.Linear(w, self.kv_size, bias=False)
+        self.o_proj = nn.Linear(self.q_size, w, bias=False)
+        self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+
+    def project(self, hidden_states: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        q_gate = self.q_proj(hidden_states)
+        query, gate = torch.chunk(q_gate.view(-1, self.num_heads, 2 * self.head_dim), 2, dim=-1)
+        query = self.q_norm(query).reshape(-1, self.q_size)
+        gate = gate.reshape(-1, self.q_size)
+        key = self.k_norm(self.k_proj(hidden_states).view(-1, self.num_kv_heads, self.head_dim)).reshape(
+            -1, self.kv_size
+        )
+        value = self.v_proj(hidden_states)
+        return query, key, value, gate
+
+
+class DuplexIOAgentMLP(nn.Module):
+    """Narrow SwiGLU MLP for AGENT_AUDIO expert."""
+
+    def __init__(self, mot_config: dict[str, Any]) -> None:
+        super().__init__()
+        w = int(mot_config["audio_width"])
+        mw = int(mot_config["audio_mlp_width"])
+        self.gate_proj = nn.Linear(w, mw, bias=False)
+        self.up_proj = nn.Linear(w, mw, bias=False)
+        self.down_proj = nn.Linear(mw, w, bias=False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.down_proj(torch.nn.functional.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class DuplexIOAgentExpertLayer(nn.Module):
+    """One layer's AGENT_AUDIO expert (exact HF submodule names for direct loading)."""
+
+    def __init__(self, config: Any, mot_config: dict[str, Any], layer_type: str) -> None:
+        super().__init__()
+        w = int(mot_config["audio_width"])
+        self.layer_type = layer_type
+        self.input_layernorm = GemmaRMSNorm(w, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = GemmaRMSNorm(w, eps=config.rms_norm_eps)
+        if layer_type == "linear_attention":
+            self.linear_attn = DuplexIOAgentGDN(config, mot_config)
+        else:
+            self.self_attn = DuplexIOAgentAttention(config, mot_config)
+        self.mlp = DuplexIOAgentMLP(mot_config)
+
+
+class DuplexIOAgentBridge(nn.Module):
+    """Boundary down/norm/up bridge for AGENT_AUDIO expert."""
+
+    def __init__(self, hidden_size: int, mot_config: dict[str, Any], eps: float) -> None:
+        super().__init__()
+        w = int(mot_config["audio_width"])
+        self.down = nn.Linear(hidden_size, w, bias=False)
+        self.norm = GemmaRMSNorm(w, eps=eps)
+        self.up = nn.Linear(w, hidden_size, bias=False)
 
 
 class DuplexIOQwenDecoderLayer(nn.Module):
@@ -545,6 +804,7 @@ class DuplexIOQwenDecoderLayer(nn.Module):
         layer_type: str,
         step: FlatStep,
         prefix: str,
+        mot_config: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_text_config
@@ -575,6 +835,11 @@ class DuplexIOQwenDecoderLayer(nn.Module):
         )
         self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.agent: DuplexIOAgentExpertLayer | None = None
+        if mot_config is not None:
+            self.agent = DuplexIOAgentExpertLayer(config, mot_config, layer_type)
+            if layer_type == "linear_attention":
+                _AGENT_GDN_REGISTRY[self.linear_attn.prefix] = (self.agent.linear_attn, self.linear_attn)
 
     def forward(
         self,
@@ -597,6 +862,39 @@ class DuplexIOQwenDecoderLayer(nn.Module):
         )
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
+
+    def forward_mot(
+        self,
+        h_text: Tensor,
+        res_text: Tensor | None,
+        h_agent: Tensor,
+        res_agent: Tensor | None,
+        positions: Tensor,
+        is_agent: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        assert self.agent is not None
+        if res_text is None:
+            res_text = h_text
+            h_text = self.input_layernorm(h_text)
+        else:
+            h_text, res_text = self.input_layernorm(h_text, res_text)
+        if res_agent is None:
+            res_agent = h_agent
+            h_agent = self.agent.input_layernorm(h_agent)
+        else:
+            h_agent, res_agent = self.agent.input_layernorm(h_agent, res_agent)
+
+        if self.layer_type == "linear_attention":
+            h_text = self.linear_attn(h_text)
+            h_agent = self.agent.linear_attn(h_agent, self.linear_attn)
+        else:
+            h_text, h_agent = self.self_attn.forward_mot(positions, h_text, h_agent, self.agent.self_attn, is_agent)
+
+        h_text, res_text = self.post_attention_layernorm(h_text, res_text)
+        h_text = self.mlp(h_text)
+        h_agent, res_agent = self.agent.post_attention_layernorm(h_agent, res_agent)
+        h_agent = self.agent.mlp(h_agent)
+        return h_text, res_text, h_agent, res_agent
 
 
 @support_torch_compile(
@@ -628,6 +926,8 @@ class DuplexIOQwenModel(nn.Module):
             cfg_branches=cfg_branches,
         )
 
+        self.mot_config: dict[str, Any] | None = getattr(vllm_config.model_config.hf_config, "mot_config", None)
+
         def get_layer(prefix: str) -> DuplexIOQwenDecoderLayer:
             layer_index = extract_layer_index(prefix)
             return DuplexIOQwenDecoderLayer(
@@ -635,10 +935,16 @@ class DuplexIOQwenModel(nn.Module):
                 config.layer_types[layer_index],
                 self.step,
                 prefix,
+                mot_config=self.mot_config,
             )
 
         self.layers = nn.ModuleList(get_layer(f"{prefix}.layers.{index}") for index in range(config.num_hidden_layers))
         self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.agent_bridge: DuplexIOAgentBridge | None = (
+            DuplexIOAgentBridge(config.hidden_size, self.mot_config, config.rms_norm_eps)
+            if self.mot_config is not None
+            else None
+        )
 
     def embed_input_ids(self, input_ids: Tensor) -> Tensor:
         return self.embed_tokens(input_ids)
@@ -649,21 +955,62 @@ class DuplexIOQwenModel(nn.Module):
         inputs_embeds: Tensor,
     ) -> Tensor:
         positions = positions.transpose(0, 1)
-        hidden_states, residual = inputs_embeds, None
+        if self.agent_bridge is None:
+            hidden_states, residual = inputs_embeds, None
+            for layer in self.layers:
+                hidden_states, residual = layer(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    residual=residual,
+                )
+            hidden_states, _ = self.norm(hidden_states, residual)
+            return hidden_states
+
+        tokens = inputs_embeds.shape[0]
+        active = self.step.active_branch
+        pos_sl = slice(active * tokens, (active + 1) * tokens) if active is not None else slice(0, tokens)
+        is_agent = self.step.positions[pos_sl, GDN.start] == 2
+        h_text, res_text = inputs_embeds, None
+        h_agent, res_agent = self.agent_bridge.down(inputs_embeds), None
         for layer in self.layers:
-            hidden_states, residual = layer(
+            h_text, res_text, h_agent, res_agent = layer.forward_mot(
+                h_text=h_text,
+                res_text=res_text,
+                h_agent=h_agent,
+                res_agent=res_agent,
                 positions=positions,
-                hidden_states=hidden_states,
-                residual=residual,
+                is_agent=is_agent,
             )
-        hidden_states, _ = self.norm(hidden_states, residual)
-        return hidden_states
+        out_text, _ = self.norm(h_text, res_text)
+        norm_agent, _ = self.agent_bridge.norm(h_agent, res_agent)
+        out_agent = self.agent_bridge.up(norm_agent)
+        return torch.where(is_agent.unsqueeze(-1), out_agent, out_text)
 
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
-        return AutoWeightsLoader(self).load_weights(
-            weights,
+        if self.agent_bridge is None:
+            return AutoWeightsLoader(self).load_weights(
+                weights,
+                mapper=self.hf_to_vllm_mapper,
+            )
+        params = dict(self.named_parameters())
+        loaded: set[str] = set()
+        standard: list[tuple[str, Tensor]] = []
+        for name, tensor in weights:
+            if name.startswith("agent_bridge.") or ".agent." in name:
+                if name not in params:
+                    raise KeyError(f"Unexpected Agent-Only MoT weight in vLLM backbone: {name}")
+                p = params[name]
+                assert p.shape == tensor.shape, f"Shape mismatch for {name}: {p.shape} vs {tensor.shape}"
+                with torch.no_grad():
+                    p.copy_(tensor.to(device=p.device, dtype=p.dtype))
+                loaded.add(name)
+            else:
+                standard.append((name, tensor))
+        loaded |= AutoWeightsLoader(self).load_weights(
+            standard,
             mapper=self.hf_to_vllm_mapper,
         )
+        return loaded
 
     @torch.inference_mode()
     def warmup_attention_splits(self, vllm_config: VllmConfig) -> None:
