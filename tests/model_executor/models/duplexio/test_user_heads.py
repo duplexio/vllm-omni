@@ -178,3 +178,22 @@ def test_loaded_user_heads_update_the_captured_graph_and_publish_version():
     assert {name: p.data_ptr() for name, p in model.named_parameters()} == pointers
     with pytest.raises(ValueError):
         model.set_policy_version(7)
+
+
+def test_tool_call_emit_head_reads_user_audio_cell_only():
+    """tool_call_emit reads USER_AUDIO_INDEX (full backbone tick), not AGENT_AUDIO_INDEX."""
+    from vllm_omni.model_executor.models.duplexio.frame_layout import AGENT_AUDIO_INDEX, USER_AUDIO_INDEX
+
+    model = head_model()
+    rows = torch.randn(4, FRAME_POSITIONS, 32)
+    _, emits_base = model.project_text(rows)
+
+    rows_agent_mut = rows.clone()
+    rows_agent_mut[:, AGENT_AUDIO_INDEX] += 10.0
+    _, emits_agent_mut = model.project_text(rows_agent_mut)
+    torch.testing.assert_close(emits_agent_mut[:, 1], emits_base[:, 1])
+
+    rows_user_mut = rows.clone()
+    rows_user_mut[:, USER_AUDIO_INDEX] += 10.0
+    _, emits_user_mut = model.project_text(rows_user_mut)
+    assert not torch.allclose(emits_user_mut[:, 1], emits_base[:, 1])
