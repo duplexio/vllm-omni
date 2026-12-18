@@ -143,12 +143,16 @@ class FramePlanner:
         audio_window_frames: int,
         max_persistent_keys: int,
         frame_block_causal_rubato: bool = False,
+        hide_agent_text: bool = False,
+        skip_voice_prompt: bool = False,
     ) -> None:
         self.cursor = cursor
         self.audio_window_frames = audio_window_frames
         self.ring_slots = 2 * (audio_window_frames + 1)
         self.max_persistent_keys = max_persistent_keys
         self.frame_block_causal_rubato = frame_block_causal_rubato
+        self.hide_agent_text = hide_agent_text
+        self.skip_voice_prompt = skip_voice_prompt
 
     def ranges(self, clock: int) -> tuple[int, int, int, int, int, int]:
         """What a position with audio clock ``clock`` sees of what is written: audio of clocks ``clock - window`` on.
@@ -191,6 +195,16 @@ class FramePlanner:
             for stream, value in frame.entries:
                 clock = cursor.live_rows
                 if stream == PROMPT:
+                    if self.skip_voice_prompt:
+                        a_rope = cursor.audio_pos if rubato else cursor.row
+                        t_rope = cursor.text_pos if rubato else cursor.row
+                        positions.append(
+                            self.invisible(
+                                Position(Embed.NOOP, rope=cursor.row, audio_rope=a_rope, text_rope=t_rope),
+                                clock,
+                            )
+                        )
+                        continue
                     cursor.audio_pos += 1
                     a_rope = cursor.audio_pos if rubato else cursor.row
                     t_rope = cursor.text_pos if rubato else cursor.row
@@ -229,14 +243,20 @@ class FramePlanner:
         clock = cursor.live_rows + 1
         row = cursor.row
         assert live_tokens is not None
+        visible_tokens = (
+            {stream: token for stream, token in live_tokens.items() if stream != AGENT}
+            if self.hide_agent_text
+            else live_tokens
+        )
         cursor.audio_pos += 1
+        # Match duplexio.decode.Decoder.live_row: text_pos advances whenever any live token is present.
         if live_tokens:
             cursor.text_pos += 1
         a_rope = cursor.audio_pos if rubato else row
         t_rope = cursor.text_pos if rubato else row
         positions = []
         for stream in (USER, AGENT, TOOL_CALL):
-            token = live_tokens.get(stream)
+            token = visible_tokens.get(stream)
             if token is not None:
                 positions.append(
                     self.real(

@@ -47,6 +47,7 @@ class DuplexIOKVLayout:
     block_size: int
     audio_window_frames: int
     max_model_len: int
+    cfg_branches: int = 1
 
     @property
     def ring_slots(self) -> int:
@@ -67,8 +68,12 @@ class DuplexIOKVLayout:
         return self.max_model_len
 
     @property
-    def max_blocks(self) -> int:
+    def branch_blocks(self) -> int:
         return cdiv(self.persistent_base + self.max_persistent_keys, self.block_size)
+
+    @property
+    def max_blocks(self) -> int:
+        return self.cfg_branches * self.branch_blocks
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -77,6 +82,7 @@ class DuplexIOKVCacheSpec(FullAttentionSpec):
 
     audio_window_frames: int
     max_model_len: int
+    cfg_branches: int = 1
 
     @property
     def layout(self) -> DuplexIOKVLayout:
@@ -84,6 +90,7 @@ class DuplexIOKVCacheSpec(FullAttentionSpec):
             block_size=self.block_size,
             audio_window_frames=self.audio_window_frames,
             max_model_len=self.max_model_len,
+            cfg_branches=self.cfg_branches,
         )
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
@@ -187,12 +194,15 @@ def make_duplexio_kv_cache_spec(
     *,
     audio_window_frames: int,
     max_model_len: int,
+    cfg_branches: int = 1,
 ) -> DuplexIOKVCacheSpec:
     """Convert an Attention-produced full spec to DuplexIO's compact spec."""
     if base.kv_quant_mode != KVQuantMode.NONE:
         raise ValueError("DuplexIO attention does not support quantized KV cache")
     if max_model_len < FRAME_POSITIONS:
         raise ValueError("DuplexIO max_model_len must fit at least one frame")
+    if cfg_branches not in (1, 2, 3):
+        raise ValueError(f"DuplexIO cfg_branches must be 1, 2, or 3; got {cfg_branches}")
     if base.block_size % 16:
         raise ValueError(
             "DuplexIO paged FlashAttention needs a KV block size divisible by 16; "
@@ -211,6 +221,7 @@ def make_duplexio_kv_cache_spec(
         non_causal=base.non_causal,
         audio_window_frames=audio_window_frames,
         max_model_len=max_model_len,
+        cfg_branches=cfg_branches,
     )
 
 

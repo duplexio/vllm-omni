@@ -43,12 +43,13 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec, KVCacheSpec
 
-from vllm_omni.model_executor.models.duplexio.frame_layout import FRAME_POSITIONS
+from vllm_omni.model_executor.models.duplexio.frame_layout import FRAME_POSITIONS, NUM_GDN_STREAMS
 from vllm_omni.model_executor.models.duplexio.kv_reclamation import (
     DuplexIOKVCacheSpec,
     DuplexIOKVLayout,
     make_duplexio_kv_cache_spec,
 )
+from vllm_omni.model_executor.models.duplexio.sampling_config import cfg_branches_from_additional_config
 from vllm_omni.model_executor.models.duplexio.stream_attention import (
     ATTENTION_COLUMNS,
     REQUEST,
@@ -84,24 +85,33 @@ class FlatStep:
     own request.
     """
 
-    def __init__(self, max_tokens: int, device: torch.device) -> None:
-        self.positions = torch.zeros(max_tokens, STEP_COLUMNS, dtype=torch.int32, device=device)
-        self.rope = torch.zeros(max_tokens, 3, dtype=torch.long, device=device)
+    def __init__(self, max_tokens: int, device: torch.device, *, cfg_branches: int = 1) -> None:
+        self.cfg_branches = cfg_branches
+        self.positions = torch.zeros(max_tokens * cfg_branches, STEP_COLUMNS, dtype=torch.int32, device=device)
+        self.rope = torch.zeros(max_tokens * cfg_branches, 3, dtype=torch.long, device=device)
         self.requests = torch.zeros(
-            max_tokens // FRAME_POSITIONS + 1, GDN_REQUEST_COLUMNS, dtype=torch.int32, device=device
+            cfg_branches,
+            max_tokens // FRAME_POSITIONS + 1,
+            GDN_REQUEST_COLUMNS,
+            dtype=torch.int32,
+            device=device,
         )
         self.num_requests: int | None = None
+        self.active_branch: int | None = None
         self.reset()
 
     def install(self, positions: Tensor, requests: Tensor) -> None:
-        """``positions`` ``(tokens, STEP_COLUMNS)`` and ``requests`` ``(requests, GDN_REQUEST_COLUMNS)`` int32."""
+        """Install ``positions`` ``(tokens, STEP_COLUMNS)`` and ``requests`` ``([K,] reqs, GDN_REQUEST_COLUMNS)``."""
         tokens = positions.shape[0]
         self.positions[:tokens].copy_(positions)
         self.rope[:tokens, 0].copy_(positions[:, ROPE_AUDIO])
         self.rope[:tokens, 1].copy_(positions[:, ROPE_TEXT])
         self.rope[:tokens, 2].copy_(positions[:, ROPE_TEXT])
-        self.requests[: requests.shape[0]].copy_(requests)
-        self.num_requests = requests.shape[0]
+        if requests.ndim == 2:
+            requests = requests.unsqueeze(0)
+        assert requests.shape[0] == self.cfg_branches
+        self.requests[:, : requests.shape[1]].copy_(requests)
+        self.num_requests = requests.shape[1]
 
     def reset(self) -> None:
         """Make every position inert: a no-op of its own frame's request."""
@@ -110,25 +120,26 @@ class FlatStep:
         self.positions[:, WRITE] = -1
         self.positions[:, ATTENTION.start + SELF_KEY] = 1  # Each sees only its own key.
         self.rope.zero_()
-        frames = torch.arange(self.requests.shape[0], device=self.requests.device, dtype=torch.int32)
+        max_reqs = self.requests.shape[1]
+        frames = torch.arange(max_reqs, device=self.requests.device, dtype=torch.int32)
         self.positions[:, ATTENTION.start + REQUEST] = torch.arange(
             tokens, device=frames.device, dtype=torch.int32
         ).div(FRAME_POSITIONS, rounding_mode="floor")
-        self.requests.copy_(
-            torch.stack(
-                (
-                    frames * FRAME_POSITIONS,
-                    frames * FRAME_POSITIONS + FRAME_POSITIONS,
-                    frames,
-                    torch.zeros_like(frames),
-                ),
-                dim=1,
-            )
+        default_reqs = torch.stack(
+            (
+                frames * FRAME_POSITIONS,
+                frames * FRAME_POSITIONS + FRAME_POSITIONS,
+                frames,
+                torch.zeros_like(frames),
+            ),
+            dim=1,
         )
+        self.requests.copy_(default_reqs.unsqueeze(0).expand(self.cfg_branches, -1, -1))
         self.num_requests = None
+        self.active_branch = None
 
-    def request_count(self, tokens: int) -> int:
-        return tokens // FRAME_POSITIONS if self.num_requests is None else self.num_requests
+    def request_count(self, branch_tokens: int) -> int:
+        return branch_tokens // FRAME_POSITIONS if self.num_requests is None else self.num_requests
 
 
 @dataclass
@@ -191,8 +202,14 @@ class DuplexIOFlashAttentionImpl(FlashAttentionImpl):
             return output.fill_(0)
         tokens = query.shape[0]
         layout = attn_metadata.layout
-        step = layer.step.positions[:tokens]
+        branch_offset = 0 if layer.step.active_branch is None else layer.step.active_branch * tokens
+        step = layer.step.positions[branch_offset : branch_offset + tokens]
         tables = attn_metadata.block_table
+        if layout.cfg_branches > 1:
+            # Each admitted request reserves ``cfg_branches * branch_blocks`` blocks;
+            # reshaping exposes branch ``b`` of request ``r`` as row ``r * cfg_branches + b``.
+            branch_blocks = layout.branch_blocks
+            tables = tables[:, : layout.cfg_branches * branch_blocks].reshape(-1, branch_blocks)
         keys, values = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         key = key.view(tokens, self.num_kv_heads, self.head_size)
         value = value.view(tokens, self.num_kv_heads, self.head_size)
@@ -316,6 +333,7 @@ class DuplexIOPagedAttention(Attention):
             base,
             audio_window_frames=config.audio_attention_window_frames,
             max_model_len=vllm_config.model_config.max_model_len,
+            cfg_branches=self.step.cfg_branches,
         )
 
 
@@ -434,6 +452,7 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             self.head_k_dim,
             self.head_v_dim,
             self.conv_kernel_size,
+            cfg_branches=self.step.cfg_branches,
         )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
@@ -447,6 +466,11 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         core_attn_out: Tensor,
     ) -> None:
         tokens = mixed_qkv.shape[0]
+        cfg_branches = self.step.cfg_branches
+        active = self.step.active_branch
+        branches = (active,) if active is not None else tuple(range(cfg_branches))
+        branch_tokens = tokens if active is not None else tokens // cfg_branches
+        assert active is not None or tokens % cfg_branches == 0
         metadata = get_forward_context().attn_metadata
         if metadata is None:
             # vLLM profiles before allocating request caches. Exercise the real
@@ -456,7 +480,9 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 torch.zeros((1, *shape), device=mixed_qkv.device, dtype=dtype)
                 for shape, dtype in zip(self.get_state_shape(), self.get_state_dtype(), strict=True)
             )
-            requests = torch.tensor([[0, tokens, 0, 1]], device=mixed_qkv.device, dtype=torch.int32)
+            requests = torch.tensor(
+                [[[0, branch_tokens, 0, 1]]] * cfg_branches, device=mixed_qkv.device, dtype=torch.int32
+            )
             num_requests = 1
         else:
             assert isinstance(metadata, dict)
@@ -464,27 +490,50 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             assert isinstance(gdn_metadata, DuplexIOGDNMetadata)
             slots = gdn_metadata.state_indices
             cache = self.kv_cache
-            num_requests = self.step.request_count(tokens)
-            requests = self.step.requests[:num_requests]
+            num_requests = self.step.request_count(branch_tokens)
+            requests = self.step.requests[:, :num_requests]
         conv_state, recurrent_state = cache
         if not is_conv_state_dim_first():
             conv_state = conv_state.transpose(-1, -2)
         g, beta = gdn_gates(a[:tokens], b[:tokens], self.A_log, self.dt_bias)
-        core_attn_out[:tokens] = flat_gdn(
-            mixed_qkv,
-            self.conv1d.weight.squeeze(1),
-            g,
-            beta,
-            conv_state,
-            recurrent_state,
-            slots,
-            self.step.positions[:tokens, GDN],
-            requests,
-            num_requests,
-            key_heads=self.num_k_heads // self.tp_size,
-            key_dim=self.head_k_dim,
-            value_dim=self.head_v_dim,
-        )
+        weight = self.conv1d.weight.squeeze(1)
+        if cfg_branches == 1:
+            core_attn_out[:tokens] = flat_gdn(
+                mixed_qkv,
+                weight,
+                g,
+                beta,
+                conv_state,
+                recurrent_state,
+                slots,
+                self.step.positions[:tokens, GDN],
+                requests[0],
+                num_requests,
+                key_heads=self.num_k_heads // self.tp_size,
+                key_dim=self.head_k_dim,
+                value_dim=self.head_v_dim,
+            )
+            return
+        conv_cols = (self.conv_kernel_size - 1) * NUM_GDN_STREAMS
+        rec_heads = NUM_GDN_STREAMS * (self.num_v_heads // self.tp_size)
+        for idx, branch in enumerate(branches):
+            sl = slice(idx * branch_tokens, (idx + 1) * branch_tokens)
+            pos_sl = slice(branch * branch_tokens, (branch + 1) * branch_tokens)
+            core_attn_out[sl] = flat_gdn(
+                mixed_qkv[sl],
+                weight,
+                g[sl],
+                beta[sl],
+                conv_state[:, :, branch * conv_cols : (branch + 1) * conv_cols],
+                recurrent_state[:, branch * rec_heads : (branch + 1) * rec_heads],
+                slots,
+                self.step.positions[pos_sl, GDN],
+                requests[branch],
+                num_requests,
+                key_heads=self.num_k_heads // self.tp_size,
+                key_dim=self.head_k_dim,
+                value_dim=self.head_v_dim,
+            )
 
 
 class DuplexIOQwenDecoderLayer(nn.Module):
@@ -572,9 +621,11 @@ class DuplexIOQwenModel(nn.Module):
         )
         # One pass's flat addressing, shared by every layer and installed by
         # the model before each backbone pass.
+        cfg_branches = cfg_branches_from_additional_config(vllm_config.additional_config)
         self.step = FlatStep(
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.device_config.device,
+            cfg_branches=cfg_branches,
         )
 
         def get_layer(prefix: str) -> DuplexIOQwenDecoderLayer:

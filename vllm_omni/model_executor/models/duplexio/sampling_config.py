@@ -40,10 +40,30 @@ class SamplingPolicy(BaseModel):
 
 
 class AudioPolicy(BaseModel):
-    """Temperature of the agent-audio head; absent, the checkpoint's; zero, the flow map's noise-free frame."""
+    """Sampling and live CFG settings of the agent-audio flow head.
+
+    ``temperature`` falls back to the checkpoint's default when absent; zero
+    draws the flow map's noise-free frame. ``text_guidance`` and
+    ``voice_guidance`` (> 1.0) enable live batched classifier-free guidance
+    (matching ``duplexio.decode``) when the engine is started with
+    ``additional_config.duplexio_cfg_branches`` >= 2 (text) or 3 (text+voice).
+    """
 
     model_config = ConfigDict(extra="forbid")
     temperature: float | None = Field(default=None, ge=0)
+    text_guidance: float = Field(default=1.0, ge=1.0)
+    voice_guidance: float = Field(default=1.0, ge=1.0)
+    guidance_rescale: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+def cfg_branches_from_additional_config(additional_config: dict | None) -> int:
+    """Validate and return ``duplexio_cfg_branches`` (1 = off, 2 = text CFG, 3 = text+voice CFG)."""
+    if not additional_config:
+        return 1
+    branches = int(additional_config.get("duplexio_cfg_branches", 1))
+    if branches not in (1, 2, 3):
+        raise ValueError(f"duplexio_cfg_branches must be 1, 2, or 3; got {branches}")
+    return branches
 
 
 class SamplingConfig(BaseModel):

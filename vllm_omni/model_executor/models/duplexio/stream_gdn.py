@@ -42,18 +42,20 @@ def gdn_cache_shapes(
     key_dim: int,
     value_dim: int,
     conv_kernel_size: int,
+    cfg_branches: int = 1,
 ) -> tuple[tuple[int, ...], ...]:
-    """Every stream's convolution history and recurrent heads, in one slot."""
+    """Every stream's convolution history and recurrent heads across CFG branches, in one slot."""
+    total_streams = NUM_GDN_STREAMS * cfg_branches
     conv_shape, recurrent_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
         tp_size,
         key_heads,
         value_heads,
         key_dim,
         value_dim,
-        (conv_kernel_size - 1) * NUM_GDN_STREAMS + 1,
+        (conv_kernel_size - 1) * total_streams + 1,
         0,
     )
-    return conv_shape, (recurrent_shape[0] * NUM_GDN_STREAMS, *recurrent_shape[1:])
+    return conv_shape, (recurrent_shape[0] * total_streams, *recurrent_shape[1:])
 
 
 def gdn_gates(a: Tensor, b: Tensor, a_log: Tensor, dt_bias: Tensor) -> tuple[Tensor, Tensor]:
