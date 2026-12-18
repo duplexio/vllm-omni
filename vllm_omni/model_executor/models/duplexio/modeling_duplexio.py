@@ -176,6 +176,8 @@ class DuplexIORequestState:
     voice_prompt: Tensor
     system_token_ids: tuple[int, ...]
     sampling: RequestSampling
+    # Causal FIFO ring buffer [z_{t-K}, ..., z_{t-1}] of the last K agent latents entering live rows.
+    prev_latent_ring: tuple[Tensor, ...] = ()
     tool_call_constraint: ToolCallConstraintState | None = None
     cursor: Cursor = field(default_factory=Cursor)
     frames: list[Frame] = field(default_factory=list)  # The current append's frames.
@@ -375,12 +377,18 @@ class DuplexIOForConditionalGeneration(
             max_rows=vllm_config.scheduler_config.max_num_seqs,
         ).configure_precision()
         self.audio_representation = ContinuousAudioRepresentation(LATENT_DIM)
+        prev_latent_window = int(config.flowmap_config.get("prev_latent_window") or 0)
+        if prev_latent_window == 0 and config.flowmap_config.get("use_prev_latent", False):
+            prev_latent_window = 1
+        self.prev_latent_window = prev_latent_window
         self.audio_sampler = FlowMap(
             LATENT_DIM,
             config.flowmap_config["mlp_dim"],
             hidden_size,
             config.flowmap_config["mlp_depth"],
             inference_steps=config.flowmap_config["inference_steps"],
+            prev_latent_window=prev_latent_window,
+            prev_latent_hidden_dim=int(config.flowmap_config.get("prev_latent_hidden_dim") or 0),
         )
         self.user_audio_input_adapter = AudioInputAdapter(
             self.user_asr.output_dim,
@@ -699,6 +707,8 @@ class DuplexIOForConditionalGeneration(
         item: PreparedAudio,
         frames: list[Frame],
         replay: list[ReplayRow] | None,
+        *,
+        record_recent: bool = True,
     ) -> None:
         """Lay one request's frames out into ``inputs``, advancing its cursor."""
         state = item.state
@@ -718,7 +728,8 @@ class DuplexIOForConditionalGeneration(
                     if len(state.frames) > 1 and item.given is None
                     else self.live_tokens(state, item.given)
                 )
-                self.record_recent_words(state, tokens)
+                if record_recent:
+                    self.record_recent_words(state, tokens)
                 live = {
                     stream: token
                     for stream, token in zip((USER, AGENT, TOOL_CALL), tokens, strict=True)
@@ -726,6 +737,8 @@ class DuplexIOForConditionalGeneration(
                 }
                 positions = planner.plan(frame, live)
                 latent = state.agent_latent if item.given_latent is None else item.given_latent
+                if self.prev_latent_window > 0 and record_recent:
+                    state.prev_latent_ring = (*state.prev_latent_ring[1:], latent)
                 feature = item.user_feature
                 if feature is None:
                     feature = self.channel_emb.new_zeros(self.user_asr.output_dim)
@@ -879,12 +892,20 @@ class DuplexIOForConditionalGeneration(
         """
         max_rows = self.vllm_config.scheduler_config.max_num_seqs
         rows = self.channel_emb.new_zeros(max_rows, FRAME_POSITIONS, self.text_config.hidden_size)
+        prev_dim = max(1, self.prev_latent_window) * LATENT_DIM
+        prev_latents = self.channel_emb.new_zeros(max_rows, prev_dim, dtype=torch.float32)
         parameters = parameters[:1].expand(max_rows, -1).contiguous()
         for size in range(1, max_rows + 1):
             key = (size, top_k, width)
             if key in self.sampling_graphs:
                 continue
-            tensors = (rows[:size], parameters[:size], self.allow_all_bitmask[:size], self.no_recent_ids[:size])
+            tensors = (
+                rows[:size],
+                prev_latents[:size],
+                parameters[:size],
+                self.allow_all_bitmask[:size],
+                self.no_recent_ids[:size],
+            )
             pool = next(iter(self.sampling_graphs.values())).graph.pool() if self.sampling_graphs else None
             self.sampling_graphs[key] = FrameInputGraph(
                 partial(self.sample_rows, top_k=top_k, support_width=width),
@@ -1160,8 +1181,13 @@ class DuplexIOForConditionalGeneration(
             rows = hidden_states[: ends[-1]].unflatten(0, (len(ends), FRAME_POSITIONS))
         else:
             rows = torch.stack([hidden_states[end - FRAME_POSITIONS : end] for end in ends])
-        inputs = self.sampling_inputs([infos[index]["duplexio_working_state"] for index in indices], rows.device)
-        tensors = (rows, inputs.parameters, inputs.tool_bitmask, inputs.recent_ids)
+        working_states = [infos[index]["duplexio_working_state"] for index in indices]
+        if self.prev_latent_window > 0:
+            prev_latents = torch.stack([torch.cat(state.prev_latent_ring, dim=-1).float() for state in working_states])
+        else:
+            prev_latents = rows.new_zeros(len(working_states), LATENT_DIM, dtype=torch.float32)
+        inputs = self.sampling_inputs(working_states, rows.device)
+        tensors = (rows, prev_latents, inputs.parameters, inputs.tool_bitmask, inputs.recent_ids)
         if self.full_cudagraph_enabled:
             graph = self.sampling_graph(tensors, inputs.top_k, inputs.support_width)
             text_ids, tool_starts, frame_logprobs, support_ids, audio = graph(tensors)
@@ -1186,7 +1212,7 @@ class DuplexIOForConditionalGeneration(
         """The sampling graph for this batch size and policy; a policy's first batch captures all sizes."""
         key = (tensors[0].shape[0], top_k, width)
         if key not in self.sampling_graphs:
-            self.capture_sampling_graphs(tensors[1], top_k, width)
+            self.capture_sampling_graphs(tensors[2], top_k, width)
         return self.sampling_graphs[key]
 
     def autocast(self, value: Tensor) -> torch.autocast:
@@ -1196,6 +1222,7 @@ class DuplexIOForConditionalGeneration(
     def sample_rows(
         self,
         rows: Tensor,
+        prev_latents: Tensor,
         parameters: Tensor,
         tool_bitmask: Tensor,
         recent_ids: Tensor,
@@ -1223,7 +1250,10 @@ class DuplexIOForConditionalGeneration(
         with torch.profiler.record_function("duplexio.audio_sampling"), self.autocast(rows):
             noise = torch.randn(rows.shape[0], LATENT_DIM, device=rows.device, dtype=torch.float32)
             audio = self.audio_sampler.sample(
-                rows[:, AGENT_AUDIO_INDEX].float(), noise, parameters[:, FLOW_TEMPERATURE]
+                rows[:, AGENT_AUDIO_INDEX].float(),
+                noise,
+                parameters[:, FLOW_TEMPERATURE],
+                prev_latent=prev_latents,
             )
             return (*sampled, audio)
 
@@ -1430,6 +1460,7 @@ class DuplexIOForConditionalGeneration(
             voice_prompt=samples.to(device, non_blocking=True),
             system_token_ids=tuple(runtime_config["duplexio_system_token_ids"]),
             sampling=self.resolve_sampling(runtime_config["duplexio_sampling"]),
+            prev_latent_ring=tuple(self.initial_agent_latents(1)[0] for _ in range(self.prev_latent_window)),
             tool_call_constraint=self.tool_call_compiler.new_state(
                 runtime_config["duplexio_tools"],
                 runtime_config["duplexio_tool_choice"],
