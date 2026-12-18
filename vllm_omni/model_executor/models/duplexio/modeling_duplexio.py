@@ -63,9 +63,7 @@ from vllm_omni.model_executor.models.duplexio.frame_layout import (
     AGENT_CELL_INDEX,
     FRAME_POSITIONS,
     FRAME_SIZE,
-    QUERY_SLOT_OFFSET,
     SAMPLE_RATE,
-    SLOT_COUNT,
     TEXT_STREAM_NAMES,
     TOOL_CALL,
     TOOL_CELL_INDEX,
@@ -78,11 +76,19 @@ from vllm_omni.model_executor.models.duplexio.qwen_backbone import (
     STEP_COLUMNS,
     DuplexIOQwenModel,
 )
-from vllm_omni.model_executor.models.duplexio.sampling_config import MAX_REPETITION_WINDOW, SamplingConfig
+from vllm_omni.model_executor.models.duplexio.sampling_config import (
+    MAX_REPETITION_WINDOW,
+    SamplingConfig,
+    cfg_branches_from_additional_config,
+)
 from vllm_omni.model_executor.models.duplexio.stream_gdn import GDN_REQUEST_COLUMNS, gdn_cache_dtypes, gdn_cache_shapes
 from vllm_omni.model_executor.models.duplexio.text_sampling import (
     FLOW_TEMPERATURE,
+    GUIDANCE_RESCALE,
+    TEXT_GUIDANCE,
+    VOICE_GUIDANCE,
     TokenSamplingOptions,
+    rescaled_guidance_batched,
     sample_streams,
     sampled_top_k,
     sampling_parameters,
@@ -178,8 +184,11 @@ class DuplexIORequestState:
     voice_prompt: Tensor
     system_token_ids: tuple[int, ...]
     sampling: RequestSampling
+    # Causal FIFO ring buffer [z_{t-K}, ..., z_{t-1}] of the last K agent latents entering live rows.
+    prev_latent_ring: tuple[Tensor, ...] = ()
     tool_call_constraint: ToolCallConstraintState | None = None
     cursor: Cursor = field(default_factory=Cursor)
+    cfg_cursors: tuple[Cursor, ...] = ()
     frames: list[Frame] = field(default_factory=list)  # The current append's frames.
     frames_seen: int = 0
     tool_call_sequence: int = 0
@@ -196,6 +205,7 @@ class DuplexIORequestState:
         """Commit an append only after its model step succeeds."""
         result = copy.copy(self)
         result.cursor = self.cursor.fork()
+        result.cfg_cursors = tuple(cursor.fork() for cursor in self.cfg_cursors)
         if self.tool_call_constraint is not None:
             result.tool_call_constraint = self.tool_call_constraint.fork()
         # Codec updates are functional; ASR batches own their mutable HF caches.
@@ -239,6 +249,8 @@ class PassInputs:
     embed: list[tuple[int, int, int, int, int]] = field(default_factory=list)
     user_sources: list[Tensor] = field(default_factory=list)
     agent_sources: list[Tensor] = field(default_factory=list)
+    branch_positions: list[list[Position]] = field(default_factory=list)
+    branch_requests: list[list[tuple[int, int, int, bool]]] = field(default_factory=list)
 
 
 REPLAY_NAMES = ("text_ids", "user_features", "agent_audio", "audio_mask", "prompt_frames")
@@ -285,6 +297,9 @@ class RequestSampling:
     user: TokenSamplingOptions
     flow_temperature: float
     parameters: tuple[float, ...]  # The row sample_streams reads, without the tool state.
+    text_guidance: float = 1.0
+    voice_guidance: float = 1.0
+    guidance_rescale: float = 0.0
 
 
 class DuplexIOForConditionalGeneration(
@@ -327,6 +342,7 @@ class DuplexIOForConditionalGeneration(
         _validate_vllm_runtime_contract(vllm_config)
         self.vllm_config = vllm_config
         self.config = config
+        self.cfg_branches = cfg_branches_from_additional_config(vllm_config.additional_config)
         self.policy_version = 0
         self.text_config = vllm_config.model_config.hf_text_config
         self.full_cudagraph_enabled = (
@@ -355,11 +371,29 @@ class DuplexIOForConditionalGeneration(
             )
         # Each text stream's role embedding, added to its tokens.
         self.channel_emb = nn.Parameter(torch.zeros(len(TEXT_STREAM_NAMES), hidden_size))
-        # The learned BOS audio cells and queries, by flat slot.
-        self.flat_cell_emb = nn.Parameter(torch.zeros(SLOT_COUNT, hidden_size))
+        # Learned query embeddings per stream for live frames without an emitted token.
+        self.query_emb = nn.Parameter(torch.zeros(len(TEXT_STREAM_NAMES), hidden_size))
         # The step's flat addressing, installed before the backbone runs.
         self.step = self.model.step
         self.step_inputs: PassInputs | None = None
+        if self.cfg_branches > 1:
+            # Static GPU staging buffers for extra CFG branches so FULL_DECODE_ONLY
+            # CUDA graphs capture the entire batched K-branch backbone pass.
+            max_extra = (self.cfg_branches - 1) * vllm_config.scheduler_config.max_num_batched_tokens
+            self.register_buffer(
+                "_cfg_embeds",
+                torch.zeros(
+                    max_extra, hidden_size, dtype=vllm_config.model_config.dtype, device=self.channel_emb.device
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_cfg_hidden",
+                torch.zeros(
+                    max_extra, hidden_size, dtype=vllm_config.model_config.dtype, device=self.channel_emb.device
+                ),
+                persistent=False,
+            )
         adapter_hidden_size = config.audio_adapter_config.get("hidden_size") or hidden_size
         self.user_asr = FastConformerEncoder.from_checkpoint(
             config.user_asr_config,
@@ -377,12 +411,18 @@ class DuplexIOForConditionalGeneration(
             max_rows=vllm_config.scheduler_config.max_num_seqs,
         ).configure_precision()
         self.audio_representation = ContinuousAudioRepresentation(LATENT_DIM)
+        prev_latent_window = int(config.flowmap_config.get("prev_latent_window") or 0)
+        if prev_latent_window == 0 and config.flowmap_config.get("use_prev_latent", False):
+            prev_latent_window = 1
+        self.prev_latent_window = prev_latent_window
         self.audio_sampler = FlowMap(
             LATENT_DIM,
             config.flowmap_config["mlp_dim"],
             hidden_size,
             config.flowmap_config["mlp_depth"],
             inference_steps=config.flowmap_config["inference_steps"],
+            prev_latent_window=prev_latent_window,
+            prev_latent_hidden_dim=int(config.flowmap_config.get("prev_latent_hidden_dim") or 0),
         )
         self.user_audio_input_adapter = AudioInputAdapter(
             self.user_asr.output_dim,
@@ -472,24 +512,49 @@ class DuplexIOForConditionalGeneration(
 
     def install_pass(self, inputs: PassInputs) -> None:
         """Upload one pass's addressing (``qwen_backbone.STEP_COLUMNS``) into the shared step."""
+        device = self.channel_emb.device
+        if self.cfg_branches == 1:
+            positions = [
+                (
+                    position.audio_rope,
+                    position.text_rope,
+                    position.write,
+                    position.region,
+                    row,
+                    *position.ranges,
+                    position.own_key,
+                    position.gdn_stream,
+                    position.gdn_real,
+                )
+                for start, end, row, _ in inputs.requests
+                for position in inputs.positions[start:end]
+            ]
+            packed = _to_device(positions, torch.int32, device).view(-1, STEP_COLUMNS)
+            requests = _to_device(inputs.requests, torch.int32, device).view(-1, GDN_REQUEST_COLUMNS)
+            self.step.install(packed, requests)
+            return
+
+        cfg_branches = self.cfg_branches
         positions = [
             (
                 position.audio_rope,
                 position.text_rope,
                 position.write,
                 position.region,
-                row,
+                row * cfg_branches + branch,
                 *position.ranges,
                 position.own_key,
                 position.gdn_stream,
                 position.gdn_real,
             )
-            for start, end, row, _ in inputs.requests
-            for position in inputs.positions[start:end]
+            for branch, (b_positions, b_requests) in enumerate(
+                zip(inputs.branch_positions, inputs.branch_requests, strict=True)
+            )
+            for start, end, row, _ in b_requests
+            for position in b_positions[start:end]
         ]
-        device = self.channel_emb.device
         packed = _to_device(positions, torch.int32, device).view(-1, STEP_COLUMNS)
-        requests = _to_device(inputs.requests, torch.int32, device).view(-1, GDN_REQUEST_COLUMNS)
+        requests = _to_device(inputs.branch_requests, torch.int32, device).view(cfg_branches, -1, GDN_REQUEST_COLUMNS)
         self.step.install(packed, requests)
 
     def prepare_audio_request(self, tokens: int, info: dict[str, Any], device: torch.device) -> PreparedAudio:
@@ -701,22 +766,34 @@ class DuplexIOForConditionalGeneration(
         item: PreparedAudio,
         frames: list[Frame],
         replay: list[ReplayRow] | None,
+        *,
+        cursor: Cursor | None = None,
+        hide_agent_text: bool = False,
+        skip_voice_prompt: bool = False,
+        record_recent: bool = True,
     ) -> None:
         """Lay one request's frames out into ``inputs``, advancing its cursor."""
         state = item.state
-        cursor = state.cursor
+        cursor = state.cursor if cursor is None else cursor
         planner = FramePlanner(
             cursor,
             audio_window_frames=self.config.audio_attention_window_frames,
             max_persistent_keys=self.vllm_config.model_config.max_model_len,
             frame_block_causal_rubato=self.config.frame_block_causal_rubato,
+            hide_agent_text=hide_agent_text,
+            skip_voice_prompt=skip_voice_prompt,
         )
         start = len(inputs.positions)
         silence = self.silence_token_id
         for frame in frames:
             if frame.kind == FrameKind.LIVE:
-                tokens = self.live_tokens(state, item.given)
-                self.record_recent_words(state, tokens)
+                tokens = (
+                    (silence, silence, silence)
+                    if len(state.frames) > 1 and item.given is None
+                    else self.live_tokens(state, item.given)
+                )
+                if record_recent:
+                    self.record_recent_words(state, tokens)
                 live = {
                     stream: token
                     for stream, token in zip((USER, AGENT, TOOL_CALL), tokens, strict=True)
@@ -724,6 +801,8 @@ class DuplexIOForConditionalGeneration(
                 }
                 positions = planner.plan(frame, live)
                 latent = state.agent_latent if item.given_latent is None else item.given_latent
+                if self.prev_latent_window > 0 and record_recent:
+                    state.prev_latent_ring = (*state.prev_latent_ring[1:], latent)
                 feature = item.user_feature
                 if feature is None:
                     feature = self.channel_emb.new_zeros(self.user_asr.output_dim)
@@ -795,6 +874,30 @@ class DuplexIOForConditionalGeneration(
         # Single-frame live appends replay one captured embedding graph per batch size.
         uniform = all(item.frame_count == 1 and item.live_frame is not None and item.given is None for item in audio)
         embeddings = self.embed_pass(inputs, uniform)
+        if self.cfg_branches > 1:
+            inputs.branch_positions = [inputs.positions]
+            inputs.branch_requests = [inputs.requests]
+            branch_tokens = embeddings.shape[0]
+            for branch in range(1, self.cfg_branches):
+                b_inputs = PassInputs()
+                skip_prompt = branch == 2
+                for index, item in enumerate(audio):
+                    frames = item.state.frames[item.frame_start : item.frame_start + item.frame_count]
+                    self.plan_frames(
+                        b_inputs,
+                        index,
+                        item,
+                        frames,
+                        None,
+                        cursor=item.state.cfg_cursors[branch - 1],
+                        hide_agent_text=True,
+                        skip_voice_prompt=skip_prompt,
+                        record_recent=False,
+                    )
+                b_embeddings = self.embed_pass(b_inputs, uniform)
+                self._cfg_embeds[(branch - 1) * branch_tokens : branch * branch_tokens].copy_(b_embeddings)
+                inputs.branch_positions.append(b_inputs.positions)
+                inputs.branch_requests.append(b_inputs.requests)
         self.step_inputs = inputs
         return [
             PreparedFrames(
@@ -835,8 +938,8 @@ class DuplexIOForConditionalGeneration(
             # Live frames without tokens: a no-op, two queries, then the frame's audio.
             frame = [
                 (Embed.NOOP, 0, 0, 0, 0),
-                (Embed.CELL, QUERY_SLOT_OFFSET + AGENT, 0, 0, 0),
-                (Embed.CELL, QUERY_SLOT_OFFSET + TOOL_CALL, 0, 0, 0),
+                (Embed.CELL, AGENT, 0, 0, 0),
+                (Embed.CELL, TOOL_CALL, 0, 0, 0),
             ]
             packed = torch.tensor(
                 [
@@ -862,7 +965,16 @@ class DuplexIOForConditionalGeneration(
             top_k = sampled_top_k((sampling.agent, sampling.user), self.text_config.vocab_size)
             width = support_width([sampling.agent], top_k)
             parameters = torch.tensor(
-                [(*sampling.parameters, sampling.flow_temperature, 0)],
+                [
+                    (
+                        *sampling.parameters,
+                        sampling.flow_temperature,
+                        0,
+                        sampling.text_guidance,
+                        sampling.voice_guidance,
+                        sampling.guidance_rescale,
+                    )
+                ],
                 dtype=torch.float32,
                 device=device,
             )
@@ -877,12 +989,22 @@ class DuplexIOForConditionalGeneration(
         """
         max_rows = self.vllm_config.scheduler_config.max_num_seqs
         rows = self.channel_emb.new_zeros(max_rows, FRAME_POSITIONS, self.text_config.hidden_size)
+        cfg_agent = self.channel_emb.new_zeros(max_rows, self.cfg_branches - 1, self.text_config.hidden_size)
+        prev_dim = max(1, self.prev_latent_window) * LATENT_DIM
+        prev_latents = self.channel_emb.new_zeros(max_rows, prev_dim, dtype=torch.float32)
         parameters = parameters[:1].expand(max_rows, -1).contiguous()
         for size in range(1, max_rows + 1):
             key = (size, top_k, width)
             if key in self.sampling_graphs:
                 continue
-            tensors = (rows[:size], parameters[:size], self.allow_all_bitmask[:size], self.no_recent_ids[:size])
+            tensors = (
+                rows[:size],
+                cfg_agent[:size],
+                prev_latents[:size],
+                parameters[:size],
+                self.allow_all_bitmask[:size],
+                self.no_recent_ids[:size],
+            )
             pool = next(iter(self.sampling_graphs.values())).graph.pool() if self.sampling_graphs else None
             self.sampling_graphs[key] = FrameInputGraph(
                 partial(self.sample_rows, top_k=top_k, support_width=width),
@@ -903,7 +1025,7 @@ class DuplexIOForConditionalGeneration(
             user = self.user_audio_input_adapter(user_sources)
             agent = self.agent_audio_input_adapter(agent_sources)
         text = self.model.embed_input_ids(torch.where(token, value, 0)) + self.channel_emb[stream]
-        cells = self.flat_cell_emb[torch.where(cell, value, 0)]
+        cells = self.query_emb[torch.where(cell, value, 0)]
         embeddings = torch.where(token[:, None], text, torch.zeros_like(text))
         embeddings = torch.where(cell[:, None], cells.to(text.dtype), embeddings)
         embeddings = torch.where((kind == int(Embed.USER_AUDIO))[:, None], user[user_index].to(text.dtype), embeddings)
@@ -924,7 +1046,32 @@ class DuplexIOForConditionalGeneration(
         del input_ids, positions, intermediate_tensors, kwargs
         assert inputs_embeds is not None
         with torch.profiler.record_function("duplexio.backbone"):
-            return self.model(positions=self.step.rope[: inputs_embeds.shape[0]], inputs_embeds=inputs_embeds)
+            tokens = inputs_embeds.shape[0]
+            if self.cfg_branches == 1:
+                return self.model(positions=self.step.rope[:tokens], inputs_embeds=inputs_embeds)
+            max_batched = self.vllm_config.scheduler_config.max_num_batched_tokens
+            extra = (self.cfg_branches - 1) * tokens
+            if tokens + extra <= max_batched:
+                self.step.active_branch = None
+                combined = torch.cat((inputs_embeds, self._cfg_embeds[:extra]), dim=0)
+                output = self.model(positions=self.step.rope[: tokens + extra], inputs_embeds=combined)
+                self._cfg_hidden[:extra].copy_(output[tokens : tokens + extra])
+                return output[:tokens]
+            # Huge prefill or startup profile run (K * tokens > max_num_batched_tokens):
+            # execute one branch per compiled call so every call stays within (1, max_num_batched_tokens).
+            self.step.active_branch = 0
+            out0 = self.model(positions=self.step.rope[:tokens], inputs_embeds=inputs_embeds)
+            if self.step.num_requests is not None:
+                for branch in range(1, self.cfg_branches):
+                    self.step.active_branch = branch
+                    sl = slice(branch * tokens, (branch + 1) * tokens)
+                    out_b = self.model(
+                        positions=self.step.rope[sl],
+                        inputs_embeds=self._cfg_embeds[(branch - 1) * tokens : branch * tokens],
+                    )
+                    self._cfg_hidden[(branch - 1) * tokens : branch * tokens].copy_(out_b)
+            self.step.active_branch = None
+            return out0
 
     def make_omni_output(self, model_output: Tensor, **kwargs: Any) -> OmniOutput:
         """Sample the three text streams and audio outside the model graph."""
@@ -1158,8 +1305,29 @@ class DuplexIOForConditionalGeneration(
             rows = hidden_states[: ends[-1]].unflatten(0, (len(ends), FRAME_POSITIONS))
         else:
             rows = torch.stack([hidden_states[end - FRAME_POSITIONS : end] for end in ends])
-        inputs = self.sampling_inputs([infos[index]["duplexio_working_state"] for index in indices], rows.device)
-        tensors = (rows, inputs.parameters, inputs.tool_bitmask, inputs.recent_ids)
+        if self.cfg_branches == 1:
+            cfg_agent_hiddens = rows.new_empty(rows.shape[0], 0, rows.shape[-1])
+        else:
+            branch_tokens = hidden_states.shape[0]
+            agent_offsets = [end - FRAME_POSITIONS + AGENT_AUDIO_INDEX for end in ends]
+            cfg_agent_hiddens = torch.stack(
+                [
+                    torch.stack(
+                        [
+                            self._cfg_hidden[(branch - 1) * branch_tokens + offset]
+                            for branch in range(1, self.cfg_branches)
+                        ]
+                    )
+                    for offset in agent_offsets
+                ]
+            )
+        working_states = [infos[index]["duplexio_working_state"] for index in indices]
+        if self.prev_latent_window > 0:
+            prev_latents = torch.stack([torch.cat(state.prev_latent_ring, dim=-1).float() for state in working_states])
+        else:
+            prev_latents = rows.new_zeros(len(working_states), LATENT_DIM, dtype=torch.float32)
+        inputs = self.sampling_inputs(working_states, rows.device)
+        tensors = (rows, cfg_agent_hiddens, prev_latents, inputs.parameters, inputs.tool_bitmask, inputs.recent_ids)
         if self.full_cudagraph_enabled:
             graph = self.sampling_graph(tensors, inputs.top_k, inputs.support_width)
             text_ids, tool_starts, frame_logprobs, support_ids, audio = graph(tensors)
@@ -1184,7 +1352,7 @@ class DuplexIOForConditionalGeneration(
         """The sampling graph for this batch size and policy; a policy's first batch captures all sizes."""
         key = (tensors[0].shape[0], top_k, width)
         if key not in self.sampling_graphs:
-            self.capture_sampling_graphs(tensors[1], top_k, width)
+            self.capture_sampling_graphs(tensors[3], top_k, width)
         return self.sampling_graphs[key]
 
     def autocast(self, value: Tensor) -> torch.autocast:
@@ -1194,6 +1362,8 @@ class DuplexIOForConditionalGeneration(
     def sample_rows(
         self,
         rows: Tensor,
+        cfg_agent_hiddens: Tensor,
+        prev_latents: Tensor,
         parameters: Tensor,
         tool_bitmask: Tensor,
         recent_ids: Tensor,
@@ -1220,8 +1390,22 @@ class DuplexIOForConditionalGeneration(
             )
         with torch.profiler.record_function("duplexio.audio_sampling"), self.autocast(rows):
             noise = torch.randn(rows.shape[0], LATENT_DIM, device=rows.device, dtype=torch.float32)
+            audio_cond = rows[:, AGENT_AUDIO_INDEX].float()
+            if cfg_agent_hiddens.shape[1] >= 1:
+                text_free = cfg_agent_hiddens[:, 0].float()
+                base = text_free
+                if cfg_agent_hiddens.shape[1] >= 2:
+                    voiceless = cfg_agent_hiddens[:, 1].float()
+                    voice_scale = parameters[:, VOICE_GUIDANCE : VOICE_GUIDANCE + 1]
+                    base = voiceless + voice_scale * (text_free - voiceless)
+                text_scale = parameters[:, TEXT_GUIDANCE : TEXT_GUIDANCE + 1]
+                guided = base + text_scale * (audio_cond - text_free)
+                audio_cond = rescaled_guidance_batched(guided, audio_cond, parameters[:, GUIDANCE_RESCALE])
             audio = self.audio_sampler.sample(
-                rows[:, AGENT_AUDIO_INDEX].float(), noise, parameters[:, FLOW_TEMPERATURE]
+                audio_cond,
+                noise,
+                parameters[:, FLOW_TEMPERATURE],
+                prev_latent=prev_latents,
             )
             return (*sampled, audio)
 
@@ -1229,7 +1413,7 @@ class DuplexIOForConditionalGeneration(
         """Project the entire request batch before any CPU-side tool decisions.
 
         ``rows`` are deciding frames: the agent and tool cells feed the LM head;
-        U carries the user's word and emit, A the agent's and tool's emits.
+        U carries the user's word, user emit, and tool-call emit; A carries the agent's emit.
         """
         user, agent = rows[:, USER_AUDIO_INDEX], rows[:, AGENT_AUDIO_INDEX]
         projected = torch.cat((rows[:, AGENT_CELL_INDEX], rows[:, TOOL_CELL_INDEX], user))
@@ -1238,7 +1422,7 @@ class DuplexIOForConditionalGeneration(
         emit_logits = torch.cat(
             (
                 self.agent_emit_head(agent),
-                self.tool_call_emit_head(agent),
+                self.tool_call_emit_head(user),
                 self.user_emit_head(user),
             ),
             dim=-1,
@@ -1270,7 +1454,16 @@ class DuplexIOForConditionalGeneration(
                     tool_state = 2
                     pending.append(row)
             constraints.append(constraint if tool_state else None)
-            parameters.append((*state.sampling.parameters, state.sampling.flow_temperature, tool_state))
+            parameters.append(
+                (
+                    *state.sampling.parameters,
+                    state.sampling.flow_temperature,
+                    tool_state,
+                    state.sampling.text_guidance,
+                    state.sampling.voice_guidance,
+                    state.sampling.guidance_rescale,
+                )
+            )
             streams += (state.sampling.agent, state.sampling.user)
         top_k = sampled_top_k(streams, vocab_size)
         if any(state.recent_text_ids != ((), ()) for state in states):
@@ -1361,6 +1554,18 @@ class DuplexIOForConditionalGeneration(
         )
         emit = (config.agent.emission.temperature, config.agent.emission.temperature, config.user.emission.temperature)
         flow_temperature = config.audio.temperature
+        text_guidance = config.audio.text_guidance
+        voice_guidance = config.audio.voice_guidance
+        if text_guidance > 1.0 and self.cfg_branches < 2:
+            raise ValueError(
+                f"text_guidance={text_guidance} requires additional_config.duplexio_cfg_branches >= 2 "
+                f"(server started with {self.cfg_branches})"
+            )
+        if voice_guidance > 1.0 and self.cfg_branches < 3:
+            raise ValueError(
+                f"voice_guidance={voice_guidance} requires additional_config.duplexio_cfg_branches == 3 "
+                f"(server started with {self.cfg_branches})"
+            )
         return RequestSampling(
             agent=agent,
             user=user,
@@ -1368,6 +1573,9 @@ class DuplexIOForConditionalGeneration(
             if flow_temperature is None
             else flow_temperature,
             parameters=sampling_parameters(agent, user, emit, self.text_config.vocab_size),
+            text_guidance=text_guidance,
+            voice_guidance=voice_guidance,
+            guidance_rescale=config.audio.guidance_rescale,
         )
 
     def compute_logits(
@@ -1428,6 +1636,8 @@ class DuplexIOForConditionalGeneration(
             voice_prompt=samples.to(device, non_blocking=True),
             system_token_ids=tuple(runtime_config["duplexio_system_token_ids"]),
             sampling=self.resolve_sampling(runtime_config["duplexio_sampling"]),
+            cfg_cursors=tuple(Cursor() for _ in range(self.cfg_branches - 1)),
+            prev_latent_ring=tuple(self.initial_agent_latents(1)[0] for _ in range(self.prev_latent_window)),
             tool_call_constraint=self.tool_call_compiler.new_state(
                 runtime_config["duplexio_tools"],
                 runtime_config["duplexio_tool_choice"],
@@ -1526,6 +1736,7 @@ class DuplexIOForConditionalGeneration(
             text_config.linear_key_head_dim,
             text_config.linear_value_head_dim,
             text_config.linear_conv_kernel_dim,
+            cfg_branches=cfg_branches_from_additional_config(vllm_config.additional_config),
         )
 
     @classmethod

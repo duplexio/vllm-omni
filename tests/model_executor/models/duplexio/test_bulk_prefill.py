@@ -19,11 +19,7 @@ from vllm_omni.model_executor.models.duplexio.fastconformer import (
 from vllm_omni.model_executor.models.duplexio.flat_plan import Cursor, Embed, append_frame_count
 from vllm_omni.model_executor.models.duplexio.frame_layout import (
     AGENT,
-    BOS_AGENT_AUDIO_SLOT,
-    BOS_USER_AUDIO_SLOT,
     FRAME_POSITIONS,
-    QUERY_SLOT_OFFSET,
-    SLOT_COUNT,
     TOOL_CALL,
 )
 from vllm_omni.model_executor.models.duplexio.modeling_duplexio import (
@@ -113,7 +109,7 @@ def model_fixture() -> DuplexIOForConditionalGeneration:
     model.audio_codec = CountingCodec()
     model.model = TextEmbedding(11)
     model.channel_emb = nn.Parameter(torch.randn(4, 11))
-    model.flat_cell_emb = nn.Parameter(torch.randn(SLOT_COUNT, 11))
+    model.query_emb = nn.Parameter(torch.randn(4, 11))
     return model
 
 
@@ -194,10 +190,10 @@ def opened(model) -> DuplexIORequestState:
 def test_the_opening_lays_out_prompt_and_system_rows_then_the_bos_frame_deciding_row_zero() -> None:
     model = model_fixture()
     embeddings, update, replay = preprocess(model, append_info(request_state(model), prefix=True))
-    # Rows, not positions: two prompt rows and three system rows; no live row yet.
-    assert replay["text_ids"].tolist() == [[2, 2, 2, 2]] * 2 + [[3, 2, 2, 2], [4, 2, 2, 2], [5, 2, 2, 2]]
-    assert replay["audio_mask"].tolist() == [False] * 5
-    assert replay["prompt_frames"].tolist() == [True, True, False, False, False]
+    # Two prompt rows, three system rows, then live row 0.
+    assert replay["text_ids"].tolist() == [[2, 2, 2, 2]] * 2 + [[3, 2, 2, 2], [4, 2, 2, 2], [5, 2, 2, 2], [2, 2, 2, 2]]
+    assert replay["audio_mask"].tolist() == [False] * 5 + [True]
+    assert replay["prompt_frames"].tolist() == [True, True, False, False, False, False]
     torch.testing.assert_close(replay["agent_audio"][:2], latent(1, 2))
     (positions,) = first_pass(model)
     assert positions == [
@@ -207,89 +203,74 @@ def test_the_opening_lays_out_prompt_and_system_rows_then_the_bos_frame_deciding
         (Embed.TOKEN, 4),
         (Embed.TOKEN, 5),
         (Embed.NOOP, 0),
-        (Embed.CELL, QUERY_SLOT_OFFSET + AGENT),
-        (Embed.CELL, QUERY_SLOT_OFFSET + TOOL_CALL),
-        (Embed.CELL, BOS_USER_AUDIO_SLOT),
-        (Embed.CELL, BOS_AGENT_AUDIO_SLOT),
+        (Embed.CELL, AGENT),
+        (Embed.CELL, TOOL_CALL),
+        (Embed.USER_AUDIO, 0),
+        (Embed.AGENT_AUDIO, 0),
     ]
-    # The append ends at the BOS frame: its last frame decides live row 0.
     assert embeddings.shape[0] == 10
     torch.testing.assert_close(embeddings[0], model.agent_audio_input_adapter(latent(1))[0])
     torch.testing.assert_close(embeddings[2], model.model.embed_input_ids(torch.tensor([3]))[0] + model.channel_emb[0])
-    torch.testing.assert_close(embeddings[6], model.flat_cell_emb[QUERY_SLOT_OFFSET + AGENT])
+    torch.testing.assert_close(embeddings[6], model.query_emb[AGENT])
     state = update["duplexio_working_state"]
     assert state.cursor == Cursor(
-        row=5,
-        live_rows=0,
-        audio_pos=2,
+        row=6,
+        live_rows=1,
+        audio_pos=3,
         text_pos=3,
-        ring_keys=0,
-        bos_clocks=[1],
-        bos_keys=2,
+        ring_keys=2,
         persistent_keys=5,
         gdn_fresh=False,
     )
-    # Voice prompt resets input_mimi on completion and leaves user_asr untouched for live row 0.
-    assert state.user_asr.next_mel_frame == 0
-    assert state.history_open
+    assert state.user_asr.next_mel_frame == 1
+    assert not state.history_open
     assert state.input_mimi == 0
     torch.testing.assert_close(model.audio_codec.waveforms[0], torch.ones(2 * 1920))
 
 
 @torch.inference_mode()
-def test_tool_rows_follow_the_live_frame_as_text_then_a_bos_frame_decides() -> None:
+def test_tool_rows_precede_the_live_frame_and_reuse_last_agent_latent() -> None:
     model = model_fixture()
     initial = request_state(model)
-    initial.cursor = Cursor(
-        row=6, live_rows=1, ring_keys=2, bos_clocks=[1], bos_keys=2, persistent_keys=5, gdn_fresh=False
-    )
+    initial.cursor = Cursor(row=6, live_rows=1, ring_keys=2, persistent_keys=5, gdn_fresh=False)
     initial.text_input_ids = (2, 9, 12, 2)
     initial.agent_latent = latent(3)[0]
     embeddings, update, replay = preprocess(model, append_info(initial, tool=(6, 7, 8)))
-    assert replay["text_ids"].tolist() == [[2, 9, 12, 2], [6, 2, 2, 2], [7, 2, 2, 2], [8, 2, 2, 2]]
-    assert replay["audio_mask"].tolist() == [True, False, False, False]
-    torch.testing.assert_close(replay["agent_audio"][0], latent(3)[0])
+    assert replay["text_ids"].tolist() == [[6, 2, 2, 2], [7, 2, 2, 2], [8, 2, 2, 2], [2, 2, 2, 2]]
+    assert replay["audio_mask"].tolist() == [False, False, False, True]
+    torch.testing.assert_close(replay["agent_audio"][3], latent(3)[0])
     (positions,) = first_pass(model)
     assert [kind for kind, _ in positions] == [
         Embed.TOKEN,
         Embed.TOKEN,
+        Embed.TOKEN,
+        Embed.NOOP,
+        Embed.NOOP,
+        Embed.NOOP,
+        Embed.CELL,
         Embed.CELL,
         Embed.USER_AUDIO,
         Embed.AGENT_AUDIO,
-        Embed.TOKEN,
-        Embed.TOKEN,
-        Embed.TOKEN,
-        Embed.NOOP,
-        Embed.NOOP,
-        Embed.NOOP,
-        Embed.CELL,
-        Embed.CELL,
-        Embed.CELL,
-        Embed.CELL,
     ]
     state = update["duplexio_working_state"]
-    # The live row's user and agent tokens, then three tool tokens; a BOS frame for the next row.
-    assert (state.cursor.persistent_keys, state.cursor.row, state.cursor.live_rows) == (10, 10, 2)
-    assert state.cursor.bos_clocks == [1, 3]
+    assert (state.cursor.persistent_keys, state.cursor.row, state.cursor.live_rows) == (8, 10, 2)
     assert state.user_asr.next_mel_frame == 1 and initial.user_asr.next_mel_frame == 0
     assert initial.cursor.persistent_keys == 5
     assert model.audio_codec.waveforms == []
-    torch.testing.assert_close(embeddings[5], model.model.embed_input_ids(torch.tensor([6]))[0] + model.channel_emb[0])
+    torch.testing.assert_close(embeddings[0], model.model.embed_input_ids(torch.tensor([6]))[0] + model.channel_emb[0])
 
 
 @torch.inference_mode()
 def test_live_frame_embeds_its_tokens_queries_and_audio() -> None:
     model = model_fixture()
     state = request_state(model)
-    state.cursor = Cursor(
-        row=6, live_rows=1, ring_keys=2, bos_clocks=[1], bos_keys=2, persistent_keys=5, gdn_fresh=False
-    )
+    state.cursor = Cursor(row=6, live_rows=1, ring_keys=2, persistent_keys=5, gdn_fresh=False)
     state.text_input_ids = (2, 9, 2, 2)
     state.agent_latent = latent(3)[0]
     embeddings, update, replay = preprocess(model, append_info(state, pcm=torch.randn(1920).numpy().tobytes()))
     torch.testing.assert_close(embeddings[0], model.model.embed_input_ids(torch.tensor([9]))[0] + model.channel_emb[1])
-    torch.testing.assert_close(embeddings[1], model.flat_cell_emb[QUERY_SLOT_OFFSET + AGENT])
-    torch.testing.assert_close(embeddings[2], model.flat_cell_emb[QUERY_SLOT_OFFSET + TOOL_CALL])
+    torch.testing.assert_close(embeddings[1], model.query_emb[AGENT])
+    torch.testing.assert_close(embeddings[2], model.query_emb[TOOL_CALL])
     torch.testing.assert_close(embeddings[3], model.user_audio_input_adapter(torch.ones(1, 8))[0])
     torch.testing.assert_close(embeddings[4], model.agent_audio_input_adapter(latent(3))[0])
     assert replay["text_ids"].tolist() == [[2, 9, 2, 2]]
@@ -346,7 +327,7 @@ def test_prefix_must_be_complete_and_consumed_once(frames: int, frames_seen: int
         preprocess(model, info)
 
 
-@pytest.mark.parametrize("prefix,chunks", [(True, (1, 1)), (False, (1, 1, 2)), (False, (2, 2)), (False, (3, 1))])
+@pytest.mark.parametrize("prefix,chunks", [(True, (1, 1)), (False, (1, 2)), (False, (2, 1))])
 @torch.inference_mode()
 def test_scheduler_chunks_preserve_embeddings_and_replay(prefix: bool, chunks: tuple[int, ...]) -> None:
     model = model_fixture()
@@ -354,9 +335,7 @@ def test_scheduler_chunks_preserve_embeddings_and_replay(prefix: bool, chunks: t
     if prefix:
         info = append_info(initial, prefix=True)
     else:
-        initial.cursor = Cursor(
-            row=7, live_rows=1, ring_keys=2, bos_clocks=[1], bos_keys=2, persistent_keys=6, gdn_fresh=False
-        )
+        initial.cursor = Cursor(row=7, live_rows=1, ring_keys=2, persistent_keys=6, gdn_fresh=False)
         info = given_info(initial, torch.randn(1920), tool=(3, 4, 5, 6, 7, 8), user_token_id=9)
     assert sum(chunks) == info["duplex"]["frame_count"]
     model.audio_codec = CountingCodec()

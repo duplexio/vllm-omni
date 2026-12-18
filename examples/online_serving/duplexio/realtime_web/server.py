@@ -69,7 +69,9 @@ def list_sample_clips(directory: Path | None) -> list[dict[str, str]]:
 def load_sampling_defaults(config_path: Path) -> dict[str, object]:
     checkpoint = CheckpointSamplingDefaults.model_validate_json(config_path.read_text(encoding="utf-8"))
     # The page shows the defaults a session gets when it overrides nothing.
-    return {**SamplingConfig().model_dump(), "audio": {"temperature": checkpoint.flowmap_config.sampling_temperature}}
+    defaults = SamplingConfig().model_dump()
+    defaults["audio"]["temperature"] = checkpoint.flowmap_config.sampling_temperature
+    return defaults
 
 
 def password_matches(password: str, password_hash: str) -> bool:

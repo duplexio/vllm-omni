@@ -26,7 +26,26 @@ REPETITION_PENALTY = slice(12, 15)
 FLOW_TEMPERATURE = 15
 # 0: no tool grammar, 1: inside or forced into a call, 2: idle and free to start one.
 TOOL_STATE = 16
+# Live classifier-free guidance scales for the agent-audio flow head.
+TEXT_GUIDANCE = 17
+VOICE_GUIDANCE = 18
+GUIDANCE_RESCALE = 19
 NO_TOP_P = 2.0  # A cumulative probability never exceeds it.
+
+
+def rescaled_guidance_batched(
+    guided: Tensor,
+    conditioned: Tensor,
+    rescale: Tensor,
+) -> Tensor:
+    """Batched guidance rescale (Lin et al. 2023), matching ``duplexio.decode.rescaled_guidance``.
+
+    ``guided`` and ``conditioned`` are ``[rows, hidden]``; ``rescale`` is ``[rows]``.
+    """
+    ratio = conditioned.float().std(dim=-1, keepdim=True) / guided.float().std(dim=-1, keepdim=True).clamp_min(1e-6)
+    alpha = rescale.to(torch.float32).unsqueeze(-1)
+    guided_f = guided.float()
+    return (alpha * guided_f * ratio + (1.0 - alpha) * guided_f).to(guided.dtype)
 
 
 def sampling_parameters(

@@ -308,7 +308,19 @@
           </label>
           <label>
             Audio temperature
-            <input id="audio-temperature" type="number" min="0.01" step="0.01" placeholder="Checkpoint default">
+            <input id="audio-temperature" type="number" min="0" step="0.01" placeholder="Checkpoint default">
+          </label>
+          <label>
+            Audio text CFG
+            <input id="audio-text-guidance" type="number" min="1" step="0.05" placeholder="1.0 = off">
+          </label>
+          <label>
+            Audio voice CFG
+            <input id="audio-voice-guidance" type="number" min="1" step="0.05" placeholder="1.0 = off">
+          </label>
+          <label>
+            Audio CFG rescale
+            <input id="audio-guidance-rescale" type="number" min="0" max="1" step="0.05" placeholder="0.0 = off">
           </label>
           <label>
             Agent/tool emit temperature

@@ -21,17 +21,14 @@ frame out from it, as ``duplexio.decode.Decoder`` appends it, and advances it.
 
 from __future__ import annotations
 
-import bisect
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from enum import IntEnum
 
 from vllm_omni.model_executor.models.duplexio.frame_layout import (
     AGENT,
-    BOS_AGENT_AUDIO_SLOT,
-    GDN_AUDIO_STREAM,
-    BOS_USER_AUDIO_SLOT,
     FRAME_POSITIONS,
-    QUERY_SLOT_OFFSET,
+    GDN_AGENT_AUDIO_STREAM,
+    GDN_USER_AUDIO_STREAM,
     SYSTEM,
     TOOL_CALL,
     USER,
@@ -42,7 +39,6 @@ class Region(IntEnum):
     """The KV region a key is written to."""
 
     RING = 0  # Live audio, modulo the ring.
-    BOS = 1  # BOS frames' audio, modulo the ring.
     PERSISTENT = 2  # Tokens and the pinned voice prompt.
 
 
@@ -51,14 +47,13 @@ class Embed(IntEnum):
 
     NOOP = 0  # Zero.
     TOKEN = 1  # The token's embedding plus its stream's channel embedding.
-    CELL = 2  # A learned cell, ``flat_cell_emb[slot]``.
+    CELL = 2  # A learned query cell, ``query_emb[stream]``.
     USER_AUDIO = 3  # The user adapter over the frame's encoder features.
     AGENT_AUDIO = 4  # The agent adapter over an agent latent.
 
 
 class FrameKind(IntEnum):
     TEXT = 0
-    BOS = 1
     LIVE = 2
 
 
@@ -76,14 +71,13 @@ PROMPT = -1  # A text-frame entry that is a pinned voice-prompt row; its id is t
 def append_frames(
     prompt_rows: int, system_token_ids: tuple[int, ...], tool_token_ids: tuple[int, ...], *, opening: bool
 ) -> list[Frame]:
-    """The frames of one append: the session's opening one, or a user-audio one."""
-    text = [(SYSTEM, token) for token in tool_token_ids]
-    frames = [] if opening else [Frame(FrameKind.LIVE)]
+    """The frames of one append: optional prefix/tool text rows, always ending with the live frame."""
+    text: list[tuple[int, int]] = []
     if opening:
-        text = [(PROMPT, row) for row in range(prompt_rows)] + [(SYSTEM, token) for token in system_token_ids] + text
-    if text or opening:
-        frames += [*text_frames(text), Frame(FrameKind.BOS)]
-    return frames
+        text += [(PROMPT, row) for row in range(prompt_rows)]
+        text += [(SYSTEM, token) for token in system_token_ids]
+    text += [(SYSTEM, token) for token in tool_token_ids]
+    return [*text_frames(text), Frame(FrameKind.LIVE)]
 
 
 def text_frames(entries: list[tuple[int, int]]) -> list[Frame]:
@@ -96,7 +90,7 @@ def text_frames(entries: list[tuple[int, int]]) -> list[Frame]:
 def append_frame_count(prompt_rows: int, system_tokens: int, tool_tokens: int, *, opening: bool) -> int:
     """``len(append_frames(...))`` from the counts alone, for the scheduler side."""
     text = tool_tokens + (prompt_rows + system_tokens if opening else 0)
-    return (0 if opening else 1) + (-(-text // FRAME_POSITIONS) + 1 if text or opening else 0)
+    return -(-text // FRAME_POSITIONS) + 1
 
 
 @dataclass
@@ -110,13 +104,11 @@ class Cursor:
         0  # The logical text/event clock: non-prompt text and token-bearing live frames (MRoPE H, W for v12+).
     )
     ring_keys: int = 0  # Keys written to the audio ring.
-    bos_clocks: list[int] = field(default_factory=list)  # The audio clock of each BOS frame.
-    bos_keys: int = 0  # Keys written to the BOS ring, two per BOS frame.
     persistent_keys: int = 0
     gdn_fresh: bool = True  # No position has written the request's GDN slot yet.
 
     def fork(self) -> Cursor:
-        return replace(self, bos_clocks=list(self.bos_clocks))
+        return replace(self)
 
 
 @dataclass
@@ -151,23 +143,52 @@ class FramePlanner:
         audio_window_frames: int,
         max_persistent_keys: int,
         frame_block_causal_rubato: bool = False,
+        hide_agent_text: bool = False,
+        skip_voice_prompt: bool = False,
     ) -> None:
         self.cursor = cursor
         self.audio_window_frames = audio_window_frames
         self.ring_slots = 2 * (audio_window_frames + 1)
+        self.ring_stride = 1 if hide_agent_text else 2
         self.max_persistent_keys = max_persistent_keys
         self.frame_block_causal_rubato = frame_block_causal_rubato
+        self.hide_agent_text = hide_agent_text
+        self.skip_voice_prompt = skip_voice_prompt
 
     def ranges(self, clock: int) -> tuple[int, int, int, int, int, int]:
         """What a position with audio clock ``clock`` sees of what is written: audio of clocks ``clock - window`` on.
 
-        Text and voice-prompt keys are persistent and always seen.
+        Text and voice-prompt keys are persistent and always seen. On isolated CFG branches
+        (``hide_agent_text=True``), only ``AGENT_AUDIO`` keys are written to the ring (stride 1)
+        and only voice-prompt keys (when not skipped) are written to persistent KV.
         """
         cursor = self.cursor
         oldest = clock - self.audio_window_frames
-        audio_start = min(2 * (max(1, oldest) - 1), cursor.ring_keys)
-        bos_start = min(2 * bisect.bisect_left(cursor.bos_clocks, oldest), cursor.bos_keys)
-        return (audio_start, cursor.ring_keys, bos_start, cursor.bos_keys, 0, cursor.persistent_keys)
+        audio_start = min(self.ring_stride * (max(1, oldest) - 1), cursor.ring_keys)
+        return (audio_start, cursor.ring_keys, 0, 0, 0, cursor.persistent_keys)
+
+    def _pos(
+        self,
+        embed: Embed,
+        value: int = 0,
+        stream: int = 0,
+        *,
+        row: int,
+        gdn_stream: int = 0,
+    ) -> Position:
+        rubato = self.frame_block_causal_rubato
+        return Position(
+            embed,
+            value,
+            stream,
+            rope=row,
+            audio_rope=self.cursor.audio_pos if rubato else row,
+            text_rope=self.cursor.text_pos if rubato else row,
+            gdn_stream=gdn_stream,
+        )
+
+    def _noop(self, row: int, clock: int) -> Position:
+        return self.invisible(self._pos(Embed.NOOP, row=row), clock)
 
     def real(self, position: Position, clock: int, region: Region) -> Position:
         """Write ``position``'s key to ``region``, then let it see everything up to and including it."""
@@ -176,16 +197,13 @@ class FramePlanner:
         if region == Region.RING:
             position.write = cursor.ring_keys % self.ring_slots
             cursor.ring_keys += 1
-        elif region == Region.BOS:
-            position.write = cursor.bos_keys % self.ring_slots
-            cursor.bos_keys += 1
         else:
             if cursor.persistent_keys >= self.max_persistent_keys:
-                raise RuntimeError("DuplexIO request exceeded its persistent KV capacity")
+                raise RuntimeError(f"persistent KV capacity exceeded ({self.max_persistent_keys})")
             position.write = cursor.persistent_keys
             cursor.persistent_keys += 1
-        position.ranges = self.ranges(clock)
         position.gdn_real = True
+        position.ranges = self.ranges(clock)
         return position
 
     def invisible(self, position: Position, clock: int) -> Position:
@@ -197,161 +215,62 @@ class FramePlanner:
     def plan(self, frame: Frame, live_tokens: dict[int, int] | None = None) -> list[Position]:
         """Lay ``frame`` out; a live frame carries ``live_tokens``, its present tokens by stream."""
         cursor = self.cursor
-        rubato = self.frame_block_causal_rubato
         if frame.kind == FrameKind.TEXT:
             positions = []
             for stream, value in frame.entries:
                 clock = cursor.live_rows
                 if stream == PROMPT:
+                    if self.skip_voice_prompt:
+                        positions.append(self._noop(cursor.row, clock))
+                        continue
                     cursor.audio_pos += 1
-                    a_rope = cursor.audio_pos if rubato else cursor.row
-                    t_rope = cursor.text_pos if rubato else cursor.row
-                    position = Position(
+                    position = self._pos(
                         Embed.AGENT_AUDIO,
                         value,
-                        rope=cursor.row,
-                        audio_rope=a_rope,
-                        text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM)
+                        row=cursor.row,
+                        gdn_stream=GDN_AGENT_AUDIO_STREAM,
+                    )
+                    positions.append(self.real(position, clock, Region.PERSISTENT))
                 else:
                     cursor.text_pos += 1
-                    a_rope = cursor.audio_pos if rubato else cursor.row
-                    t_rope = cursor.text_pos if rubato else cursor.row
-                    position = Position(
-                        Embed.TOKEN,
-                        value,
-                        stream,
-                        rope=cursor.row,
-                        audio_rope=a_rope,
-                        text_rope=t_rope,
-                    )
-                positions.append(self.real(position, clock, Region.PERSISTENT))
+                    if self.hide_agent_text:
+                        positions.append(self._noop(cursor.row, clock))
+                    else:
+                        position = self._pos(Embed.TOKEN, value, stream, row=cursor.row)
+                        positions.append(self.real(position, clock, Region.PERSISTENT))
                 cursor.row += 1
             while len(positions) < FRAME_POSITIONS:
-                a_rope = cursor.audio_pos if rubato else cursor.row
-                t_rope = cursor.text_pos if rubato else cursor.row
-                positions.append(
-                    self.invisible(
-                        Position(Embed.NOOP, rope=cursor.row, audio_rope=a_rope, text_rope=t_rope),
-                        cursor.live_rows,
-                    )
-                )
+                positions.append(self._noop(cursor.row, cursor.live_rows))
             return positions
         clock = cursor.live_rows + 1
         row = cursor.row
-        if frame.kind == FrameKind.BOS:
-            cursor.bos_clocks.append(clock)
-            a_rope = (cursor.audio_pos + 1) if rubato else row
-            t_rope = cursor.text_pos if rubato else row
-            positions = [
-                self.invisible(Position(Embed.NOOP, rope=row, audio_rope=a_rope, text_rope=t_rope), clock),
-                self.invisible(
-                    Position(
-                        Embed.CELL,
-                        QUERY_SLOT_OFFSET + AGENT,
-                        rope=row,
-                        audio_rope=a_rope,
-                        text_rope=t_rope,
-                    ),
-                    clock,
-                ),
-                self.invisible(
-                    Position(
-                        Embed.CELL,
-                        QUERY_SLOT_OFFSET + TOOL_CALL,
-                        rope=row,
-                        audio_rope=a_rope,
-                        text_rope=t_rope,
-                    ),
-                    clock,
-                ),
-            ]
-            positions.append(
-                self.real(
-                    Position(
-                        Embed.CELL,
-                        BOS_USER_AUDIO_SLOT,
-                        rope=row,
-                        audio_rope=a_rope,
-                        text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
-                    clock,
-                    Region.BOS,
-                )
-            )
-            positions.append(
-                self.real(
-                    Position(
-                        Embed.CELL,
-                        BOS_AGENT_AUDIO_SLOT,
-                        rope=row,
-                        audio_rope=a_rope,
-                        text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
-                    clock,
-                    Region.BOS,
-                )
-            )
-            if rubato:
-                frame_ranges = self.ranges(clock)
-                for pos in positions:
-                    pos.ranges = frame_ranges
-                cursor.row += 1
-            return positions
         assert live_tokens is not None
         cursor.audio_pos += 1
+        # Match duplexio.decode.Decoder.live_row: text_pos advances whenever any live token is present.
         if live_tokens:
             cursor.text_pos += 1
-        a_rope = cursor.audio_pos if rubato else row
-        t_rope = cursor.text_pos if rubato else row
         positions = []
-        for stream in (USER, AGENT, TOOL_CALL):
-            token = live_tokens.get(stream)
-            if token is not None:
-                positions.append(
-                    self.real(
-                        Position(
-                            Embed.TOKEN,
-                            token,
-                            stream,
-                            rope=row,
-                            audio_rope=a_rope,
-                            text_rope=t_rope,
-                        ),
-                        clock,
-                        Region.PERSISTENT,
+        if self.hide_agent_text:
+            # Isolated AGENT_AUDIO CFG (duplexio#94): only AGENT_AUDIO commits to KV & GDN stream 2.
+            positions.extend(self._noop(row, clock) for _ in range(FRAME_POSITIONS - 1))
+        else:
+            for stream in (USER, AGENT, TOOL_CALL):
+                token = live_tokens.get(stream)
+                if token is not None:
+                    positions.append(
+                        self.real(self._pos(Embed.TOKEN, token, stream, row=row), clock, Region.PERSISTENT)
                     )
-                )
-            elif stream == USER:
-                positions.append(
-                    self.invisible(Position(Embed.NOOP, rope=row, audio_rope=a_rope, text_rope=t_rope), clock)
-                )
-            else:
-                positions.append(
-                    self.invisible(
-                        Position(
-                            Embed.CELL,
-                            QUERY_SLOT_OFFSET + stream,
-                            rope=row,
-                            audio_rope=a_rope,
-                            text_rope=t_rope,
-                        ),
-                        clock,
-                    )
-                )
-        positions.append(
-            self.real(
-                Position(Embed.USER_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
-                clock,
-                Region.RING,
+                elif stream == USER:
+                    positions.append(self._noop(row, clock))
+                else:
+                    positions.append(self.invisible(self._pos(Embed.CELL, stream, row=row), clock))
+            positions.append(
+                self.real(self._pos(Embed.USER_AUDIO, row=row, gdn_stream=GDN_USER_AUDIO_STREAM), clock, Region.RING)
             )
-        )
         positions.append(
-            self.real(
-                Position(
-                    Embed.AGENT_AUDIO, rope=row, audio_rope=a_rope, text_rope=t_rope, gdn_stream=GDN_AUDIO_STREAM),
-                clock,
-                Region.RING,
-            )
+            self.real(self._pos(Embed.AGENT_AUDIO, row=row, gdn_stream=GDN_AGENT_AUDIO_STREAM), clock, Region.RING)
         )
-        if rubato:
+        if self.frame_block_causal_rubato:
             frame_ranges = self.ranges(clock)
             for pos in positions:
                 pos.ranges = frame_ranges
