@@ -98,3 +98,67 @@ def test_prev_latent_flowmap_compiles_fullgraph_on_gpu(window: int, hidden_dim: 
     eager_out = flow.sample(cond, noise, temp, prev_latent=prev)
     compiled_out = compiled(cond, noise, temp, prev_latent=prev)
     torch.testing.assert_close(compiled_out, eager_out, atol=1e-4, rtol=1e-4)
+
+
+def test_plan_frames_record_recent_false_preserves_prev_latent_ring() -> None:
+    """Extra CFG branches calling plan_frames(..., record_recent=False) must not mutate prev_latent_ring."""
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.duplexio.flat_plan import Cursor, Frame, FrameKind
+    from vllm_omni.model_executor.models.duplexio.modeling_duplexio import (
+        DuplexIOForConditionalGeneration,
+        PassInputs,
+        PreparedAudio,
+    )
+
+    k = 4
+    ring_init = tuple(torch.full((32,), float(i)) for i in range(k))
+    new_latent = torch.full((32,), 99.0)
+    state = SimpleNamespace(
+        agent_latent=new_latent,
+        prev_latent_ring=ring_init,
+        frames=[Frame(kind=FrameKind.LIVE)],
+        cursor=Cursor(),
+        text_input_ids=(0, 0, 0, 0),
+        recent_text_ids=((), ()),
+        sampling=SimpleNamespace(
+            agent=SimpleNamespace(repetition_window=64),
+            user=SimpleNamespace(repetition_window=64),
+        ),
+    )
+    stub = SimpleNamespace(
+        config=SimpleNamespace(audio_attention_window_frames=256, frame_block_causal_rubato=False),
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=4096)),
+        silence_token_id=0,
+        pad_token_id=1,
+        prev_latent_window=k,
+        user_asr=SimpleNamespace(output_dim=8),
+        channel_emb=torch.zeros(4, 8),
+        live_tokens=lambda st, given: (0, 0, 0),
+        record_recent_words=lambda st, toks: None,
+    )
+    item = PreparedAudio(
+        state=state,
+        frame_start=0,
+        frame_count=1,
+        prompt_start=0,
+        prompt_count=0,
+        live_frame=None,
+        user_feature=torch.zeros(8),
+        given=None,
+        given_latent=None,
+    )
+
+    # Extra CFG branch (record_recent=False) MUST leave prev_latent_ring untouched!
+    DuplexIOForConditionalGeneration.plan_frames(
+        stub, PassInputs(), 0, item, [Frame(kind=FrameKind.LIVE)], None, record_recent=False
+    )
+    assert all(torch.equal(a, b) for a, b in zip(state.prev_latent_ring, ring_init, strict=True))
+
+    # Branch 0 (record_recent=True) MUST push new_latent exactly once!
+    state.cursor = Cursor()
+    DuplexIOForConditionalGeneration.plan_frames(
+        stub, PassInputs(), 0, item, [Frame(kind=FrameKind.LIVE)], None, record_recent=True
+    )
+    expected = (*ring_init[1:], new_latent)
+    assert all(torch.equal(a, b) for a, b in zip(state.prev_latent_ring, expected, strict=True))

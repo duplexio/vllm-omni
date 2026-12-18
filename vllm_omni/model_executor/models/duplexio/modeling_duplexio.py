@@ -707,6 +707,8 @@ class DuplexIOForConditionalGeneration(
         item: PreparedAudio,
         frames: list[Frame],
         replay: list[ReplayRow] | None,
+        *,
+        record_recent: bool = True,
     ) -> None:
         """Lay one request's frames out into ``inputs``, advancing its cursor."""
         state = item.state
@@ -726,7 +728,8 @@ class DuplexIOForConditionalGeneration(
                     if len(state.frames) > 1 and item.given is None
                     else self.live_tokens(state, item.given)
                 )
-                self.record_recent_words(state, tokens)
+                if record_recent:
+                    self.record_recent_words(state, tokens)
                 live = {
                     stream: token
                     for stream, token in zip((USER, AGENT, TOOL_CALL), tokens, strict=True)
@@ -734,7 +737,7 @@ class DuplexIOForConditionalGeneration(
                 }
                 positions = planner.plan(frame, live)
                 latent = state.agent_latent if item.given_latent is None else item.given_latent
-                if self.prev_latent_window > 0:
+                if self.prev_latent_window > 0 and record_recent:
                     state.prev_latent_ring = (*state.prev_latent_ring[1:], latent)
                 feature = item.user_feature
                 if feature is None:
