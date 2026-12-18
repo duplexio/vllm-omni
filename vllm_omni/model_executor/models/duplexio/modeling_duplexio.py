@@ -1261,7 +1261,7 @@ class DuplexIOForConditionalGeneration(
         """Project the entire request batch before any CPU-side tool decisions.
 
         ``rows`` are deciding frames: the agent and tool cells feed the LM head;
-        U carries the user's word and emit, A the agent's and tool's emits.
+        U carries the user's word, user emit, and tool-call emit; A carries the agent's emit.
         """
         user, agent = rows[:, USER_AUDIO_INDEX], rows[:, AGENT_AUDIO_INDEX]
         projected = torch.cat((rows[:, AGENT_CELL_INDEX], rows[:, TOOL_CELL_INDEX], user))
@@ -1270,7 +1270,7 @@ class DuplexIOForConditionalGeneration(
         emit_logits = torch.cat(
             (
                 self.agent_emit_head(agent),
-                self.tool_call_emit_head(agent),
+                self.tool_call_emit_head(user),
                 self.user_emit_head(user),
             ),
             dim=-1,
