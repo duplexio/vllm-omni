@@ -31,16 +31,14 @@ from vllm_omni.model_executor.models.duplexio.text_sampling import rescaled_guid
 
 
 def test_frame_planner_cfg_branches_preserve_frame_parity_and_isolation() -> None:
-    """Branches 0 (cond), 1 (text_free), and 2 (voiceless) emit identical frame counts with exact masking."""
+    """Branches 0 (cond), 1 (voice-only isolated AGENT_AUDIO), and 2 (voiceless) match duplexio#94."""
     opening = append_frames(prompt_rows=7, system_token_ids=(10, 11, 12), tool_token_ids=(), opening=True)
     live_tokens = {USER: 42, AGENT: 99, TOOL_CALL: 77}
 
     c0, c1, c2 = Cursor(), Cursor(), Cursor()
-    p0 = FramePlanner(c0, audio_window_frames=16, max_persistent_keys=1024)
-    p1 = FramePlanner(c1, audio_window_frames=16, max_persistent_keys=1024, hide_agent_text=True)
-    p2 = FramePlanner(
-        c2, audio_window_frames=16, max_persistent_keys=1024, hide_agent_text=True, skip_voice_prompt=True
-    )
+    p0 = FramePlanner(c0, audio_window_frames=4, max_persistent_keys=1024)
+    p1 = FramePlanner(c1, audio_window_frames=4, max_persistent_keys=1024, hide_agent_text=True)
+    p2 = FramePlanner(c2, audio_window_frames=4, max_persistent_keys=1024, hide_agent_text=True, skip_voice_prompt=True)
 
     for frame in opening:
         args = (frame, live_tokens) if frame.kind == FrameKind.LIVE else (frame,)
@@ -48,31 +46,42 @@ def test_frame_planner_cfg_branches_preserve_frame_parity_and_isolation() -> Non
         assert len(pos0) == len(pos1) == len(pos2) == FRAME_POSITIONS
 
         if frame.kind == FrameKind.LIVE:
-            # Branch 0 commits AGENT token 99; branches 1 & 2 leave AGENT as invisible CELL query.
-            assert pos0[1].embed == Embed.TOKEN and pos0[1].value == 99 and pos0[1].write >= 0 and pos0[1].gdn_real
-            for hidden_pos in (pos1[1], pos2[1]):
-                assert hidden_pos.embed == Embed.CELL
-                assert hidden_pos.value == AGENT
-                assert hidden_pos.write == -1
-                assert not hidden_pos.gdn_real
-                assert hidden_pos.own_key
-            # USER & TOOL_CALL remain visible on all branches.
-            assert pos0[0].value == pos1[0].value == pos2[0].value == 42
-            assert pos0[2].value == pos1[2].value == pos2[2].value == 77
+            # Branch 0 commits all text tokens + USER_AUDIO + AGENT_AUDIO.
+            assert pos0[0].embed == Embed.TOKEN and pos0[0].value == 42 and pos0[0].gdn_real
+            assert pos0[1].embed == Embed.TOKEN and pos0[1].value == 99 and pos0[1].gdn_real
+            assert pos0[2].embed == Embed.TOKEN and pos0[2].value == 77 and pos0[2].gdn_real
+            assert pos0[3].embed == Embed.USER_AUDIO and pos0[3].gdn_real
+            assert pos0[4].embed == Embed.AGENT_AUDIO and pos0[4].gdn_real
+            # Branches 1 & 2 isolate AGENT_AUDIO: slots 0..3 are NOOP (no KV write, no GDN step), only slot 4 commits.
+            for branch_pos in (pos1, pos2):
+                for noop in branch_pos[:4]:
+                    assert noop.embed == Embed.NOOP
+                    assert noop.write == -1
+                    assert not noop.gdn_real
+                assert branch_pos[4].embed == Embed.AGENT_AUDIO
+                assert branch_pos[4].write == 0
+                assert branch_pos[4].gdn_real
 
-    # Voiceless branch skipped all 7 voice-prompt rows and did not advance its persistent keys or clock for them.
+    # Exact KV counts: Branch 1 holds ONLY the 7 voice-prompt persistent keys + 1 AGENT_AUDIO ring key;
+    # Branch 2 holds 0 persistent keys + 1 AGENT_AUDIO ring key.
     assert c0.row == c1.row == 7 + 3 + 1
     assert c2.row == 3 + 1
     assert c0.persistent_keys == 7 + 3 + 3  # 7 prompt + 3 system + 3 live tokens
-    assert c1.persistent_keys == 7 + 3 + 2  # AGENT token hidden
-    assert c2.persistent_keys == 3 + 2  # prompt & AGENT token hidden
+    assert c1.persistent_keys == 7  # ONLY 7 voice-prompt AGENT_AUDIO keys
+    assert c2.persistent_keys == 0  # ZERO persistent keys
+    assert c0.ring_keys == 2
+    assert c1.ring_keys == c2.ring_keys == 1
 
-    # RUBATO parity (duplexio.decode.Decoder.live_row): agent-only live tokens still advance text_pos on hidden branches.
-    agent_only = append_frames(prompt_rows=0, system_token_ids=(), tool_token_ids=(), opening=False)[0]
-    p0.plan(agent_only, {AGENT: 123})
-    p1.plan(agent_only, {AGENT: 123})
-    p2.plan(agent_only, {AGENT: 123})
-    assert c0.text_pos == c1.text_pos == c2.text_pos == 3 + 2
+    # Sliding window stride parity: after 7 more live frames (8 total, window=4 -> frames 4..8 = 5 frames),
+    # Branch 0 sees 10 ring keys [6, 16) while isolated Branches 1 & 2 see 5 ring keys [3, 8).
+    live_frame = append_frames(prompt_rows=0, system_token_ids=(), tool_token_ids=(), opening=False)[0]
+    for _ in range(7):
+        pos0 = p0.plan(live_frame, {AGENT: 123})
+        pos1 = p1.plan(live_frame, {AGENT: 123})
+        pos2 = p2.plan(live_frame, {AGENT: 123})
+    assert c0.text_pos == c1.text_pos == c2.text_pos == 3 + 8
+    assert pos0[4].ranges[:2] == (6, 16)
+    assert pos1[4].ranges[:2] == pos2[4].ranges[:2] == (3, 8)
 
 
 def test_kv_layout_and_gdn_shapes_scale_with_cfg_branches() -> None:
