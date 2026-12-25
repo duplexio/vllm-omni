@@ -411,6 +411,7 @@ class DuplexIOForConditionalGeneration(
             max_rows=vllm_config.scheduler_config.max_num_seqs,
         ).configure_precision()
         self.audio_representation = ContinuousAudioRepresentation(LATENT_DIM)
+        self._initial_agent_latent = torch.zeros(LATENT_DIM, dtype=self.channel_emb.dtype)
         prev_latent_window = int(config.flowmap_config.get("prev_latent_window") or 0)
         if prev_latent_window == 0 and config.flowmap_config.get("use_prev_latent", False):
             prev_latent_window = 1
@@ -1683,9 +1684,27 @@ class DuplexIOForConditionalGeneration(
             state.output_mimi = cache
         return [value[0, 0] for value in decoded]
 
+    @torch.inference_mode()
+    def _compute_initial_agent_latent(self) -> None:
+        """Normalized encoding of one silent frame (80 ms of zeros), matching training."""
+        device = self.channel_emb.device
+        silent = torch.zeros(1, 1, FRAME_SIZE, device=device, dtype=torch.float32)
+        (encoded,), _ = self.audio_codec.encode_batch([silent], [self.audio_codec.new_state(1)])
+        self._initial_agent_latent = (
+            self.audio_representation.normalize(encoded[0].T)[0].to(dtype=self.channel_emb.dtype).clone()
+        )
+
     def initial_agent_latents(self, frames: int) -> Tensor:
         """Placeholder before the first prediction and on text-only rows."""
-        return self.channel_emb.new_zeros(frames, LATENT_DIM)
+        return (
+            self._initial_agent_latent.to(
+                device=self.channel_emb.device,
+                dtype=self.channel_emb.dtype,
+            )
+            .unsqueeze(0)
+            .expand(frames, -1)
+            .clone()
+        )
 
     # The checkpoint carries the user ASR's whole RNN-T; the model reads only its encoder.
     # Applied in order: checkpoints nest the backbone under ``llm.base_model``
@@ -1706,6 +1725,8 @@ class DuplexIOForConditionalGeneration(
 
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
         loaded = AutoWeightsLoader(self).load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        if any(name.startswith(("audio_codec.", "audio_representation.")) for name in loaded):
+            self._compute_initial_agent_latent()
         if any(name.startswith("user_asr.") for name in loaded):
             self.user_asr.capture_graphs()
         return loaded
