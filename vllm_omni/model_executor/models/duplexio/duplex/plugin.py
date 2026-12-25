@@ -104,6 +104,7 @@ def append_fields(
     pcm: bytes,
     *,
     prefix: bool,
+    prefix_only: bool = False,
     tool_token_ids: list[int],
     tool_generation: int,
     decode_audio: bool,
@@ -111,24 +112,27 @@ def append_fields(
 ) -> tuple[list[int], dict[str, object]]:
     """Scheduler slots and worker fields of one append.
 
-    The opening append (``prefix``, without PCM) is the voice prompt and system
-    tokens; any other is a live frame of ``pcm``. Tool-result tokens follow
-    either. Rows are laid out as whole frames of ``FRAME_POSITIONS`` scheduler
-    slots (``flat_plan.append_frames``). A ``given_frame`` replays conversation
-    history: the live frame hears its tokens and agent audio instead of the
-    model's last prediction. Given frames must lead the conversation.
+    The opening append (``prefix``, without PCM when ``prefix_only``) is the
+    voice prompt and system tokens; any other is a live frame of ``pcm``.
+    Tool-result tokens follow either. Rows are laid out as whole frames of
+    ``FRAME_POSITIONS`` scheduler slots (``flat_plan.append_frames``). A
+    ``given_frame`` replays conversation history: the live frame hears its
+    tokens and agent audio instead of the model's last prediction. Given frames
+    must lead the conversation.
     """
     frame_count = append_frame_count(
         runtime_config["duplexio_voice_prompt_frames"],
         len(runtime_config["duplexio_system_token_ids"]),
         len(tool_token_ids),
         opening=prefix,
+        prefix_only=prefix_only,
     )
     prompt_token_ids = [runtime_config["duplexio_scheduler_token_id"]] * (frame_count * FRAME_POSITIONS)
     return prompt_token_ids, {
         "pcm": pcm,
         "frame_count": frame_count,
         "duplexio_prefix": prefix,
+        "duplexio_prefix_only": prefix_only,
         "duplexio_tool_token_ids": tool_token_ids,
         "duplexio_tool_generation": tool_generation,
         "decode_audio": decode_audio,
@@ -177,10 +181,32 @@ class DuplexIODuplexPlugin(DuplexModelPlugin):
     ) -> DuplexAppendPlan:
         del sampling_params
         assert isinstance(payload, Mapping)
-        opening = seq <= 1
-        pcm = decode_pcm_f32le_payload(
-            payload, sample_rate_hz=SAMPLE_RATE, exact_samples=FRAME_SIZE, model="DuplexIO"
-        )
+        if payload == OPEN_PAYLOAD:
+            prompt_token_ids, fields = append_fields(
+                runtime_config,
+                b"",
+                prefix=True,
+                prefix_only=True,
+                tool_token_ids=[],
+                tool_generation=0,
+                decode_audio=False,
+            )
+            return DuplexAppendPlan(
+                prompt=build_duplex_append_prompt(
+                    request_id=request_id,
+                    fence=fence,
+                    session_config=session_config,
+                    runtime_config=runtime_config,
+                    seq=seq,
+                    turn_seq=turn_seq,
+                    payload=dict(payload),
+                    final=final,
+                    prompt_token_ids=prompt_token_ids,
+                    model_fields=fields,
+                )
+            )
+        opening = seq <= 1 and runtime_config["duplexio_start_role"] != "agent"
+        pcm = decode_pcm_f32le_payload(payload, sample_rate_hz=SAMPLE_RATE, exact_samples=FRAME_SIZE, model="DuplexIO")
         results = self.data_plane.take_tool_results(request_id, runtime_config["duplexio_tool_results"])
         prompt_token_ids, fields = append_fields(
             runtime_config,
@@ -220,8 +246,9 @@ class DuplexIODuplexPlugin(DuplexModelPlugin):
         return None
 
     def session_open_payload(self, runtime_config: Mapping[str, object]) -> dict[str, object] | None:
-        """Sessions open on the first user-audio frame; no separate BOS append is needed."""
-        del runtime_config
+        """Assistant-first sessions prefill their prefix query so word 0 lands on live row 0."""
+        if runtime_config["duplexio_start_role"] == "agent":
+            return dict(OPEN_PAYLOAD)
         return None
 
     # ---- session policy ----

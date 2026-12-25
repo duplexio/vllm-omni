@@ -30,6 +30,8 @@ TOOL_STATE = 16
 TEXT_GUIDANCE = 17
 VOICE_GUIDANCE = 18
 GUIDANCE_RESCALE = 19
+# Non-zero on an assistant-first prefix-query frame (samples word 0 for live row 0).
+PREFIX_QUERY = 20
 NO_TOP_P = 2.0  # A cumulative probability never exceeds it.
 
 
@@ -164,9 +166,18 @@ def sample_streams(
     tempered = emit_logits.float() / emit_temperature.masked_fill(emit_greedy, 1)
     emitted = torch.where(emit_greedy, tempered >= 0, torch.rand_like(tempered) < torch.sigmoid(tempered))
     # A call's rows always emit; an idle row's emit draw decides whether one starts.
+    # A prefix-query row emits only the opening agent token (word 0 for live row 0).
     tool_state = parameters[:, TOOL_STATE]
     tool_starts = emitted[:, 1] & (tool_state == 2)
-    emitted = torch.stack((emitted[:, 0], (tool_state == 1) | tool_starts, emitted[:, 2]), dim=1)
+    prefix_query = parameters[:, PREFIX_QUERY] != 0
+    emitted = torch.stack(
+        (
+            emitted[:, 0] | prefix_query,
+            ((tool_state == 1) | tool_starts) & ~prefix_query,
+            emitted[:, 2] & ~prefix_query,
+        ),
+        dim=1,
+    )
     # Every stream scores the decision it took, drawn or forced, under its
     # tempered head; a greedy decision has probability one.
     emit_logprobs = F.logsigmoid(torch.where(emitted, tempered, -tempered)).masked_fill(emit_greedy, 0)
