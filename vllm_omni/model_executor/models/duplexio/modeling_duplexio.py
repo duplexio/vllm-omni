@@ -975,6 +975,7 @@ class DuplexIOForConditionalGeneration(
                         sampling.text_guidance,
                         sampling.voice_guidance,
                         sampling.guidance_rescale,
+                        0.0,
                     )
                 ],
                 dtype=torch.float32,
