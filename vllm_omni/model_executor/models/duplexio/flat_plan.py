@@ -54,6 +54,7 @@ class Embed(IntEnum):
 
 class FrameKind(IntEnum):
     TEXT = 0
+    QUERY = 1
     LIVE = 2
 
 
@@ -69,15 +70,21 @@ PROMPT = -1  # A text-frame entry that is a pinned voice-prompt row; its id is t
 
 
 def append_frames(
-    prompt_rows: int, system_token_ids: tuple[int, ...], tool_token_ids: tuple[int, ...], *, opening: bool
+    prompt_rows: int,
+    system_token_ids: tuple[int, ...],
+    tool_token_ids: tuple[int, ...],
+    *,
+    opening: bool,
+    prefix_only: bool = False,
 ) -> list[Frame]:
-    """The frames of one append: optional prefix/tool text rows, always ending with the live frame."""
+    """The frames of one append: optional prefix/tool text rows, ending with a live or prefix-query frame."""
     text: list[tuple[int, int]] = []
     if opening:
         text += [(PROMPT, row) for row in range(prompt_rows)]
         text += [(SYSTEM, token) for token in system_token_ids]
     text += [(SYSTEM, token) for token in tool_token_ids]
-    return [*text_frames(text), Frame(FrameKind.LIVE)]
+    tail = Frame(FrameKind.QUERY) if prefix_only else Frame(FrameKind.LIVE)
+    return [*text_frames(text), tail]
 
 
 def text_frames(entries: list[tuple[int, int]]) -> list[Frame]:
@@ -87,8 +94,16 @@ def text_frames(entries: list[tuple[int, int]]) -> list[Frame]:
     ]
 
 
-def append_frame_count(prompt_rows: int, system_tokens: int, tool_tokens: int, *, opening: bool) -> int:
+def append_frame_count(
+    prompt_rows: int,
+    system_tokens: int,
+    tool_tokens: int,
+    *,
+    opening: bool,
+    prefix_only: bool = False,
+) -> int:
     """``len(append_frames(...))`` from the counts alone, for the scheduler side."""
+    del prefix_only
     text = tool_tokens + (prompt_rows + system_tokens if opening else 0)
     return -(-text // FRAME_POSITIONS) + 1
 
@@ -242,6 +257,19 @@ class FramePlanner:
             while len(positions) < FRAME_POSITIONS:
                 positions.append(self._noop(cursor.row, cursor.live_rows))
             return positions
+        if frame.kind == FrameKind.QUERY:
+            # Non-committing prefix queries on the final text row, matching layout.py's frame_query.
+            row = max(0, cursor.row - 1)
+            clock = cursor.live_rows
+            if self.hide_agent_text:
+                return [self._noop(row, clock) for _ in range(FRAME_POSITIONS)]
+            return [
+                self._noop(row, clock),
+                self.invisible(self._pos(Embed.CELL, AGENT, row=row), clock),
+                self.invisible(self._pos(Embed.CELL, TOOL_CALL, row=row), clock),
+                self._noop(row, clock),
+                self._noop(row, clock),
+            ]
         clock = cursor.live_rows + 1
         row = cursor.row
         assert live_tokens is not None
