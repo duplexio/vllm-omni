@@ -1553,9 +1553,10 @@ class DuplexIOForConditionalGeneration(
                 text.tool_calls[row] = self.tool_call_compiler.take_completed_call(constraint)
 
     def resolve_sampling(self, sampling: Mapping[str, Any]) -> RequestSampling:
-        """Validate a session's sampling once; agent text and tool calls share the agent policy."""
+        """Validate a session's sampling once; ``tool`` inherits ``agent`` when omitted."""
         config = SamplingConfig.model_validate(sampling)
-        agent, user = (
+        tool_policy = config.agent if config.tool is None else config.tool
+        agent, tool, user = (
             TokenSamplingOptions(
                 policy.content.temperature,
                 policy.content.top_k,
@@ -1563,9 +1564,14 @@ class DuplexIOForConditionalGeneration(
                 policy.content.repetition_penalty,
                 policy.content.repetition_window,
             )
-            for policy in (config.agent, config.user)
+            for policy in (config.agent, tool_policy, config.user)
         )
-        emit = (config.agent.emission.temperature, config.agent.emission.temperature, config.user.emission.temperature)
+        emit = (config.agent.emission.temperature, tool_policy.emission.temperature, config.user.emission.temperature)
+        emit_bias = (
+            config.agent.emission.logit_bias(),
+            tool_policy.emission.logit_bias(),
+            config.user.emission.logit_bias(),
+        )
         flow_temperature = config.audio.temperature
         text_guidance = config.audio.text_guidance
         voice_guidance = config.audio.voice_guidance
@@ -1585,7 +1591,14 @@ class DuplexIOForConditionalGeneration(
             flow_temperature=self.config.flowmap_config["sampling_temperature"]
             if flow_temperature is None
             else flow_temperature,
-            parameters=sampling_parameters(agent, user, emit, self.text_config.vocab_size),
+            parameters=sampling_parameters(
+                agent,
+                user,
+                emit,
+                self.text_config.vocab_size,
+                tool=tool,
+                emit_bias=emit_bias,
+            ),
             text_guidance=text_guidance,
             voice_guidance=voice_guidance,
             guidance_rescale=config.audio.guidance_rescale,

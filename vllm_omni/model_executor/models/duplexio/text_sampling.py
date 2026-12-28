@@ -22,16 +22,17 @@ class TokenSamplingOptions:
 # holds one value per stream, in logits order (agent, tool, user).
 TEMPERATURE, TOP_K, TOP_P, EMIT_TEMPERATURE = slice(0, 3), slice(3, 6), slice(6, 9), slice(9, 12)
 REPETITION_PENALTY = slice(12, 15)
+EMIT_BIAS = slice(15, 18)
 # The flow-map audio head's temperature, read after text sampling.
-FLOW_TEMPERATURE = 15
+FLOW_TEMPERATURE = 18
 # 0: no tool grammar, 1: inside or forced into a call, 2: idle and free to start one.
-TOOL_STATE = 16
+TOOL_STATE = 19
 # Live classifier-free guidance scales for the agent-audio flow head.
-TEXT_GUIDANCE = 17
-VOICE_GUIDANCE = 18
-GUIDANCE_RESCALE = 19
+TEXT_GUIDANCE = 20
+VOICE_GUIDANCE = 21
+GUIDANCE_RESCALE = 22
 # Non-zero on an assistant-first prefix-query frame (samples word 0 for live row 0).
-PREFIX_QUERY = 20
+PREFIX_QUERY = 23
 NO_TOP_P = 2.0  # A cumulative probability never exceeds it.
 
 
@@ -51,10 +52,16 @@ def rescaled_guidance_batched(
 
 
 def sampling_parameters(
-    agent: TokenSamplingOptions, user: TokenSamplingOptions, emit: tuple[float, float, float], vocab_size: int
+    agent: TokenSamplingOptions,
+    user: TokenSamplingOptions,
+    emit: tuple[float, float, float],
+    vocab_size: int,
+    *,
+    tool: TokenSamplingOptions | None = None,
+    emit_bias: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> tuple[float, ...]:
     """A request's row of ``sample_streams`` parameters, without its tool state."""
-    streams = (agent, agent, user)
+    streams = (agent, agent if tool is None else tool, user)
     return (
         *(options.temperature for options in streams),
         *(float(options.top_k or vocab_size) for options in streams),
@@ -64,6 +71,7 @@ def sampling_parameters(
         agent.repetition_penalty,
         1.0,
         user.repetition_penalty,
+        *emit_bias,
     )
 
 
@@ -163,7 +171,7 @@ def sample_streams(
         support = indices[:, :2, :support_width].masked_fill(~kept, -1).int()
 
     emit_greedy = emit_temperature == 0
-    tempered = emit_logits.float() / emit_temperature.masked_fill(emit_greedy, 1)
+    tempered = (emit_logits.float() + parameters[:, EMIT_BIAS]) / emit_temperature.masked_fill(emit_greedy, 1)
     emitted = torch.where(emit_greedy, tempered >= 0, torch.rand_like(tempered) < torch.sigmoid(tempered))
     # A call's rows always emit; an idle row's emit draw decides whether one starts.
     # A prefix-query row emits only the opening agent token (word 0 for live row 0).

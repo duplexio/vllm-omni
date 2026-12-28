@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Sampling configuration of one DuplexIO session, fixed when it starts."""
 
+import math
+
 from pydantic import BaseModel, ConfigDict, Field
 
 # The longest repetition window a policy may ask for; the sampling graphs take
@@ -10,10 +12,19 @@ MAX_REPETITION_WINDOW = 256
 
 
 class EmissionPolicy(BaseModel):
-    """Temperature of a stream's speak-versus-silence decision; zero is greedy."""
+    """Temperature and probability threshold of a stream's speak-versus-silence decision.
+
+    Zero temperature is greedy (emits when ``sigmoid(logit) >= threshold``).
+    ``threshold`` shifts the emit logit by ``-log(threshold / (1 - threshold))``:
+    ``0.5`` is neutral (zero bias); lower values emit more eagerly.
+    """
 
     model_config = ConfigDict(extra="forbid")
     temperature: float = Field(default=0.0, ge=0)
+    threshold: float = Field(default=0.5, gt=0.0, lt=1.0)
+
+    def logit_bias(self) -> float:
+        return 0.0 if self.threshold == 0.5 else -math.log(self.threshold / (1.0 - self.threshold))
 
 
 class ContentPolicy(BaseModel):
@@ -67,7 +78,7 @@ def cfg_branches_from_additional_config(additional_config: dict | None) -> int:
 
 
 class SamplingConfig(BaseModel):
-    """Per-stream sampling: the agent's text and tool calls share its policy; the user stream transcribes."""
+    """Per-stream sampling: ``tool`` inherits ``agent`` when omitted; ``user`` transcribes."""
 
     model_config = ConfigDict(extra="forbid")
     agent: SamplingPolicy = Field(
@@ -76,5 +87,6 @@ class SamplingConfig(BaseModel):
             content=ContentPolicy(temperature=0.6, top_k=20, top_p=0.95),
         )
     )
+    tool: SamplingPolicy | None = None
     user: SamplingPolicy = Field(default_factory=SamplingPolicy)
     audio: AudioPolicy = Field(default_factory=AudioPolicy)

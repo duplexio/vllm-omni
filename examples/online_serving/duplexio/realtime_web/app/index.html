@@ -323,10 +323,22 @@
             <input id="audio-guidance-rescale" type="number" min="0" max="1" step="0.05" placeholder="0.0 = off">
           </label>
           <label>
-            Agent/tool emit temperature
+            Agent emit temperature
             <input id="agent-emit-temperature" type="number" min="0" step="0.01" placeholder="Checkpoint default">
           </label>
-          <small>Text settings choose words; the audio temperature shapes the agent's voice; emit temperatures control the agent and tool-call speak-versus-silence gates. Zero is deterministic. A repetition penalty above 1 discourages the agent from repeating its last words; tool calls are never penalized.</small>
+          <label>
+            Agent emit threshold
+            <input id="agent-emit-threshold" type="number" min="0.05" max="0.95" step="0.02" placeholder="0.50">
+          </label>
+          <label>
+            Tool emit temperature
+            <input id="tool-emit-temperature" type="number" min="0" step="0.01" placeholder="Same as agent">
+          </label>
+          <label>
+            Tool emit threshold
+            <input id="tool-emit-threshold" type="number" min="0.05" max="0.95" step="0.02" placeholder="0.50">
+          </label>
+          <small>Text settings choose words; audio temperature & CFG shape the agent's voice; emit temperatures & thresholds control speak-versus-silence gates independently for agent speech and tool calls (lower threshold emits more eagerly; 0.50 is neutral; 0 temperature is greedy).</small>
         </fieldset>
       </details>
       <fieldset id="tool-picker" class="tool-picker">
