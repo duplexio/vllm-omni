@@ -47,13 +47,13 @@ class FastConformerStreamState:
         self.length = 0
         # A packed batch keeps every cache as a view of one ``[batch, elements]``
         # buffer, so moving rows costs one copy; containers are built on demand.
-        self.flat: Tensor | None = None
-        self.layout: FlatCacheLayout | None = None
+        self.packed: Tensor | None = None
+        self.layout: PackedCacheLayout | None = None
 
     @classmethod
-    def packed(cls, layout: FlatCacheLayout, flat: Tensor) -> FastConformerStreamState:
+    def packed(cls, layout: PackedCacheLayout, packed: Tensor) -> FastConformerStreamState:
         state = cls()
-        state.flat, state.layout = flat, layout
+        state.packed, state.layout = packed, layout
         return state
 
     @classmethod
@@ -74,7 +74,7 @@ class FastConformerStreamState:
 
     def materialize(self) -> None:
         """Build packed containers, or slice this row's out of its batch."""
-        if self.flat is not None and self._past_key_values is None:
+        if self.packed is not None and self._past_key_values is None:
             self._past_key_values, self._padding_cache = self.layout.containers(self.tensors())
         batch = self.batch
         if batch is None:
@@ -101,14 +101,14 @@ class FastConformerStreamState:
     def cached_frames(self) -> int:
         if self.batch is not None:
             return self.batch.cached_frames
-        if self.flat is not None:
+        if self.packed is not None:
             return self.layout.cached_frames
         return 0 if self._past_key_values is None else self._past_key_values.layers[0].keys.shape[-2]
 
     def tensors(self) -> list[Tensor]:
         """Initialized cache storage, in layer order."""
-        if self.flat is not None:
-            return self.layout.views(self.flat)
+        if self.packed is not None:
+            return self.layout.views(self.packed)
         return [tensor for layer in self.past_key_values.layers for tensor in (layer.keys, layer.values)] + [
             layer.cache for layer in self.padding_cache.layers.values()
         ]
@@ -133,9 +133,9 @@ class FastConformerStreamState:
         values: list[Tensor] = []
         unpacked: dict[int, list[Tensor]] = {}
         for start, source, first, length in runs:
-            if source.flat is not None and source.layout.key == destination.layout.key:
-                targets.append(destination.flat[start : start + length])
-                values.append(source.flat[first : first + length])
+            if source.packed is not None and source.layout.key == destination.layout.key:
+                targets.append(destination.packed[start : start + length])
+                values.append(source.packed[first : first + length])
                 continue
             if not unpacked:
                 unpacked[id(destination)] = destination.tensors()
@@ -150,7 +150,7 @@ class FastConformerStreamState:
         """Absolute frames consumed, beyond the retained window."""
         if self.batch is not None:
             return self.length
-        if self.flat is not None:
+        if self.packed is not None:
             return self.layout.cached_frames
         return 0 if self._past_key_values is None else self._past_key_values.get_seq_length()
 
@@ -189,8 +189,8 @@ class FastConformerStreamState:
         ]
 
 
-class FlatCacheLayout:
-    """Where each cache of one batch row sits within a flat row of one dtype."""
+class PackedCacheLayout:
+    """Where each cache of one batch row sits within a packed row of one dtype."""
 
     def __init__(self, template: FastConformerStreamState) -> None:
         tensors = template.tensors()
@@ -210,8 +210,8 @@ class FlatCacheLayout:
         """Flatten batched tensors into one row-major ``[batch, elements]`` buffer."""
         return torch.cat([tensor.reshape(tensor.shape[0], -1) for tensor in tensors], dim=1)
 
-    def views(self, flat: Tensor) -> list[Tensor]:
-        pieces = flat.split(self.sizes, dim=1)
+    def views(self, packed: Tensor) -> list[Tensor]:
+        pieces = packed.split(self.sizes, dim=1)
         return [piece.view(-1, *shape) for piece, shape in zip(pieces, self.shapes, strict=True)]
 
     def containers(self, tensors: list[Tensor]) -> tuple[Any, Any]:
@@ -323,7 +323,7 @@ class FastConformerGraph:
     """Replay one full-window encoder batch without retaining request-owned state.
 
     Inputs and outputs are packed: caches come in with one copy per run of rows
-    and leave, together with the hidden states, as one flat clone. Graphs of
+    and leave, together with the hidden states, as one packed clone. Graphs of
     every batch size may share one memory ``pool``: replays run one at a time on
     one stream, and only each graph's packed output outlives its replay. They
     also share a capture ``stream`` of their own: cuBLAS keys its workspace by
@@ -340,7 +340,7 @@ class FastConformerGraph:
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         self.features = features.clone()
-        self.layout = FlatCacheLayout(state)
+        self.layout = PackedCacheLayout(state)
         self.state = FastConformerStreamState.packed(self.layout, self.layout.pack(state.tensors()))
 
         def run() -> tuple[Tensor, FastConformerStreamState]:
@@ -360,8 +360,8 @@ class FastConformerGraph:
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph, pool=pool, stream=self.stream):
             hidden, output_state = run()
-            self.output = FlatCacheLayout.pack([hidden, *output_state.tensors()])
-        output_layout = FlatCacheLayout(output_state)
+            self.output = PackedCacheLayout.pack([hidden, *output_state.tensors()])
+        output_layout = PackedCacheLayout(output_state)
         # Steady windows keep their shape, so outputs feed the next replay row-wise.
         self.output_layout = self.layout if output_layout.key == self.layout.key else output_layout
         self.hidden_shape = hidden.shape

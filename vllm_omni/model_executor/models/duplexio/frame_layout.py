@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""DuplexIO's flat sequence: rows of 80 ms frames laid out as single positions.
+"""DuplexIO's packed frame sequence: rows of 80 ms frames laid out as single positions.
 
 A row (time frame) holds up to four text tokens (system, user, agent, tool
 call) and two audio cells. The flat layout keeps only what a row carries, in

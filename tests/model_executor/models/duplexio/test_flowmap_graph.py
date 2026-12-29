@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.models.duplexio.flowmap import FlowMap
-from vllm_omni.model_executor.models.duplexio.modeling_duplexio import FrameInputGraph
+from vllm_omni.model_executor.models.duplexio.modeling_duplexio import CUDAGraphRunner
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -23,7 +23,7 @@ def test_flowmap_graph_replays_owned_outputs(steps: int) -> None:
         temperature = torch.rand(batch, device="cuda")
         with torch.autocast("cuda", dtype=torch.bfloat16):
             if batch not in graphs:
-                graphs[batch] = FrameInputGraph(
+                graphs[batch] = CUDAGraphRunner(
                     lambda *inputs: (compiled(*inputs),), (conditioning, noise, temperature)
                 )
 

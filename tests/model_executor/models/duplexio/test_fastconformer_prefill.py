@@ -265,7 +265,7 @@ def test_encoder_graph_rebatches_groups_without_restacking(encoder, monkeypatch)
                 # One copy per run of rows from the same packed batch.
                 assert copies and sum(copies) <= len(order)
             # Rows stay views of one packed replay output, so the next replay copies each run once.
-            assert all(actual_states[index].encoder.batch.flat is not None for index in order)
+            assert all(actual_states[index].encoder.batch.packed is not None for index in order)
         if step == 12:
             # A rejected step rolls back to earlier state, which later replays must not touch.
             snapshot = [copy.copy(state.encoder) for state in actual_states]

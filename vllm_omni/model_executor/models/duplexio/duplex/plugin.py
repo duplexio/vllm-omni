@@ -7,7 +7,7 @@ voice prompt and system tokens (and any pending tool result), closed by the
 frame that decides live row 0. Every later append is one 80 ms client (or
 silence) frame, with a pending tool result after it as text rows. Each append
 returns one prediction, the decision at its last frame
-(``flat_plan.append_frames``), so T user frames give T + 1 predictions and
+(``frame_plan.append_frames``), so T user frames give T + 1 predictions and
 prediction k is live row k.
 """
 
@@ -40,9 +40,9 @@ from vllm_omni.engine.duplex.plugin import (
 from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload
 from vllm_omni.model_executor.common.duplex.pcm_buffer import FixedFramePcmAppendBuffer
 from vllm_omni.model_executor.models.duplexio.duplex.data_plane import DuplexIODataPlane
-from vllm_omni.model_executor.models.duplexio.flat_plan import append_frame_count
 from vllm_omni.model_executor.models.duplexio.frame_layout import FRAME_POSITIONS, FRAME_SIZE, SAMPLE_RATE
 from vllm_omni.model_executor.models.duplexio.frame_output import frame_fields
+from vllm_omni.model_executor.models.duplexio.frame_plan import append_frame_count
 from vllm_omni.model_executor.models.duplexio.sampling_config import SamplingConfig
 from vllm_omni.model_executor.models.duplexio.tool_calling import tool_call_grammar
 
@@ -115,7 +115,7 @@ def append_fields(
     The opening append (``prefix``, without PCM when ``prefix_only``) is the
     voice prompt and system tokens; any other is a live frame of ``pcm``.
     Tool-result tokens follow either. Rows are laid out as whole frames of
-    ``FRAME_POSITIONS`` scheduler slots (``flat_plan.append_frames``). A
+    ``FRAME_POSITIONS`` scheduler slots (``frame_plan.append_frames``). A
     ``given_frame`` replays conversation history: the live frame hears its
     tokens and agent audio instead of the model's last prediction. Given frames
     must lead the conversation.
@@ -432,7 +432,7 @@ def session_runtime_config(config: DuplexSessionConfig, model_config: ModelConfi
         raise DuplexRuntimeConfigError(str(exc), code="invalid_tools") from exc
     # An empty prompt is a prompt, as in training; only a session without one gets the default.
     system_prompt = hf_config.default_system_prompt if config.instructions is None else config.instructions
-    system_token_ids = student_prompt_token_ids(tokenizer, system_prompt, tools, start_role)
+    system_token_ids = system_prompt_token_ids(tokenizer, system_prompt, tools, start_role)
     return {
         "instructions": config.instructions,
         "duplexio_sampling": session_sampling(config),
@@ -596,7 +596,7 @@ def normalize_tool_choice(value: object, tools: list[dict[str, Any]]) -> dict[st
     return {"mode": "named", "name": name}
 
 
-def student_prompt_token_ids(
+def system_prompt_token_ids(
     tokenizer: Any, system_prompt: str, tools: list[dict[str, Any]], start_role: str
 ) -> list[int]:
     """The system block and the first speaker's cue, rendered by the export's DuplexIO prompt template.

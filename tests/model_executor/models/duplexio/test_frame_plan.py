@@ -1,9 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Flat positions see exactly what duplexio's decoder lets them see, and step the streams it steps."""
+"""Packed frame positions see exactly what duplexio's decoder lets them see, and step the streams it steps."""
 
 import pytest
 
-from vllm_omni.model_executor.models.duplexio.flat_plan import (
+from vllm_omni.model_executor.models.duplexio.frame_layout import (
+    AGENT,
+    FRAME_POSITIONS,
+    SYSTEM,
+    TOOL_CALL,
+    USER,
+)
+from vllm_omni.model_executor.models.duplexio.frame_plan import (
     PROMPT,
     Cursor,
     Embed,
@@ -13,13 +20,6 @@ from vllm_omni.model_executor.models.duplexio.flat_plan import (
     Region,
     append_frame_count,
     append_frames,
-)
-from vllm_omni.model_executor.models.duplexio.frame_layout import (
-    AGENT,
-    FRAME_POSITIONS,
-    SYSTEM,
-    TOOL_CALL,
-    USER,
 )
 
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Qwen3.5 backbone layers over DuplexIO's flat sequence."""
+"""Qwen3.5 backbone layers over DuplexIO's packed frame sequence."""
 
 from __future__ import annotations
 
@@ -55,12 +55,12 @@ from vllm_omni.model_executor.models.duplexio.stream_attention import (
     REQUEST,
     SELF_KEY,
     attention_splits,
-    flat_paged_attention,
+    duplexio_paged_attention,
 )
 from vllm_omni.model_executor.models.duplexio.stream_gdn import (
     GDN_COLUMNS,
     GDN_REQUEST_COLUMNS,
-    flat_gdn,
+    duplexio_gdn,
     gdn_cache_dtypes,
     gdn_cache_shapes,
     gdn_gates,
@@ -68,15 +68,15 @@ from vllm_omni.model_executor.models.duplexio.stream_gdn import (
 
 # Columns of a pass's packed per-position addressing: the two RoPE clocks
 # (T = audio, H/W = text), the KV write (a slot within a region, -1 for none,
-# and the region: ``flat_plan.Region``), then attention and GDN metadata.
+# and the region: ``frame_plan.Region``), then attention and GDN metadata.
 ROPE_AUDIO, ROPE_TEXT, WRITE, WRITE_REGION = 0, 1, 2, 3
 ATTENTION = slice(4, 4 + ATTENTION_COLUMNS)
 GDN = slice(4 + ATTENTION_COLUMNS, 4 + ATTENTION_COLUMNS + GDN_COLUMNS)
 STEP_COLUMNS = 4 + ATTENTION_COLUMNS + GDN_COLUMNS
 
 
-class FlatStep:
-    """One backbone pass's flat addressing, at stable device addresses.
+class DuplexIOStepMetadata:
+    """One backbone pass's step addressing, at stable device addresses.
 
     The model installs a pass's positions before running it; every layer
     reads them. A request's positions in a pass are contiguous and whole
@@ -149,7 +149,7 @@ class DuplexIOAttentionMetadata:
 
 
 class DuplexIOFlashAttentionMetadataBuilder(AttentionMetadataBuilder[DuplexIOAttentionMetadata]):
-    """Hand the step's block table to the impl; the model's ``FlatStep`` holds all addressing."""
+    """Hand the step's block table to the impl; the model's ``DuplexIOStepMetadata`` holds all addressing."""
 
     _cudagraph_support = AttentionCGSupport.ALWAYS
 
@@ -182,7 +182,7 @@ class DuplexIOFlashAttentionMetadataBuilder(AttentionMetadataBuilder[DuplexIOAtt
 
 
 class DuplexIOFlashAttentionImpl(FlashAttentionImpl):
-    """Paged attention of flat positions over their request's cache layout."""
+    """Paged attention of packed frame positions over their request's cache layout."""
 
     def forward(
         self,
@@ -225,7 +225,7 @@ class DuplexIOFlashAttentionImpl(FlashAttentionImpl):
         pages = tables[request.long(), torch.div(logical, layout.block_size, rounding_mode="floor").long()]
         slots = (pages.long() * layout.block_size + logical % layout.block_size).masked_fill(~written, -1)
         reshape_and_cache_flash(key, value, keys, values, slots, self.kv_cache_dtype, layer._k_scale, layer._v_scale)
-        flat_paged_attention(
+        duplexio_paged_attention(
             query.view(tokens, self.num_heads, self.head_size),
             key,
             value,
@@ -263,7 +263,7 @@ class DuplexIOGDNMetadata:
 
 
 class DuplexIOGDNAttentionMetadataBuilder(AttentionMetadataBuilder[DuplexIOGDNMetadata]):
-    """Each request's GDN cache slot, at a stable address; the model's ``FlatStep`` holds the rest."""
+    """Each request's GDN cache slot, at a stable address; the model's ``DuplexIOStepMetadata`` holds the rest."""
 
     def __init__(
         self,
@@ -321,7 +321,7 @@ class DuplexIOGDNAttentionBackend(GDNAttentionBackend):
 class DuplexIOPagedAttention(Attention):
     """Attention layer that declares DuplexIO's cache layout; its impl addresses slots from ``step``."""
 
-    def __init__(self, *args: Any, step: FlatStep, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, step: DuplexIOStepMetadata, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.step = step
 
@@ -345,7 +345,7 @@ class DuplexIOQwenAttention(nn.Module):
         config: Any,
         *,
         vllm_config: VllmConfig,
-        step: FlatStep,
+        step: DuplexIOStepMetadata,
         prefix: str,
     ) -> None:
         super().__init__()
@@ -444,13 +444,13 @@ class DuplexIOQwenAttention(nn.Module):
 
 
 class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
-    """Qwen GDN whose positions each step their own stream (``stream_gdn.flat_gdn``)."""
+    """Qwen GDN whose positions each step their own stream (``stream_gdn.duplexio_gdn``)."""
 
     def __init__(
         self,
         config: Any,
         vllm_config: VllmConfig,
-        step: FlatStep,
+        step: DuplexIOStepMetadata,
         prefix: str,
     ) -> None:
         super().__init__(
@@ -524,7 +524,7 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         g, beta = gdn_gates(a[:tokens], b[:tokens], self.A_log, self.dt_bias)
         weight = self.conv1d.weight.squeeze(1)
         if cfg_branches == 1:
-            flat_gdn(
+            duplexio_gdn(
                 mixed_qkv,
                 weight,
                 g,
@@ -547,7 +547,7 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         for idx, branch in enumerate(branches):
             sl = slice(idx * branch_tokens, (idx + 1) * branch_tokens)
             pos_sl = slice(branch * branch_tokens, (branch + 1) * branch_tokens)
-            flat_gdn(
+            duplexio_gdn(
                 mixed_qkv[sl],
                 weight,
                 g[sl],
@@ -688,7 +688,7 @@ class DuplexIOAgentGDN(nn.Module):
             agent_rec = recurrent_state[
                 :, branch * rec_heads + 2 * full_hv : branch * rec_heads + 2 * full_hv + self.num_v_heads, :, :
             ]
-            flat_gdn(
+            duplexio_gdn(
                 mixed_qkv[sl].contiguous(),
                 w,
                 g[sl].contiguous(),
@@ -803,7 +803,7 @@ class DuplexIOQwenDecoderLayer(nn.Module):
         self,
         vllm_config: VllmConfig,
         layer_type: str,
-        step: FlatStep,
+        step: DuplexIOStepMetadata,
         prefix: str,
         mot_config: dict[str, Any] | None = None,
     ) -> None:
@@ -918,10 +918,10 @@ class DuplexIOQwenModel(nn.Module):
             self.vocab_size,
             config.hidden_size,
         )
-        # One pass's flat addressing, shared by every layer and installed by
+        # One pass's step addressing, shared by every layer and installed by
         # the model before each backbone pass.
         cfg_branches = cfg_branches_from_additional_config(vllm_config.additional_config)
-        self.step = FlatStep(
+        self.step = DuplexIOStepMetadata(
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.device_config.device,
             cfg_branches=cfg_branches,
@@ -1015,7 +1015,7 @@ class DuplexIOQwenModel(nn.Module):
 
     @torch.inference_mode()
     def warmup_attention_splits(self, vllm_config: VllmConfig) -> None:
-        """Compile every reachable ``SPLITS`` specialization of ``flat_paged_attention`` on real cache strides."""
+        """Compile every reachable ``SPLITS`` specialization of ``duplexio_paged_attention`` on real cache strides."""
         full_layer = next((layer.self_attn for layer in self.layers if layer.layer_type == "full_attention"), None)
         if full_layer is None or full_layer.attn.kv_cache.numel() == 0:
             return
@@ -1041,7 +1041,7 @@ class DuplexIOQwenModel(nn.Module):
         warmup_output = torch.empty_like(query)
         splits = 1
         while splits <= max_splits:
-            flat_paged_attention(
+            duplexio_paged_attention(
                 query,
                 key,
                 value,
@@ -1061,7 +1061,7 @@ class DuplexIOQwenModel(nn.Module):
 
 
 __all__ = [
-    "FlatStep",
+    "DuplexIOStepMetadata",
     "DuplexIOFlashAttentionBackend",
     "DuplexIOFlashAttentionMetadataBuilder",
     "DuplexIOGDNAttentionBackend",
