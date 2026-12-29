@@ -349,12 +349,8 @@ class DuplexIOForConditionalGeneration(
             vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
             and not vllm_config.model_config.enforce_eager
         )
-        if self.full_cudagraph_enabled:
-            # Frame embedding and the draws each compile whole, then capture.
-            self.project_positions = torch.compile(self.project_positions, fullgraph=True, dynamic=True)
-            self.sample_rows = torch.compile(self.sample_rows, fullgraph=True, dynamic=True)
         self.frame_input_graphs: dict[int, FrameInputGraph] = {}
-        self.sampling_graphs: dict[tuple[int, int | None], FrameInputGraph] = {}
+        self.sampling_graphs: dict[tuple[int, int | None, int], FrameInputGraph] = {}
         self.pad_token_id = config.pad_token_id
         self.silence_token_id = config.silence_token_id
         hidden_size = self.text_config.hidden_size
@@ -849,8 +845,11 @@ class DuplexIOForConditionalGeneration(
         agent_sources = torch.stack([zero.expand(LATENT_DIM), *(x.float() for x in inputs.agent_sources)])
         projected = (packed, user_sources, agent_sources)
         with torch.profiler.record_function("duplexio.frame_inputs"):
-            if graph and self.full_cudagraph_enabled:
-                (embeddings,) = self.frame_input_graph(projected)(projected)
+            input_graph = (
+                self.frame_input_graphs.get(packed.shape[0]) if (graph and self.full_cudagraph_enabled) else None
+            )
+            if input_graph is not None:
+                (embeddings,) = input_graph(projected)
             else:
                 (embeddings,) = self.project_positions(*projected)
         return embeddings
@@ -909,26 +908,9 @@ class DuplexIOForConditionalGeneration(
             for item, (start, end), replay in zip(audio, spans, replays, strict=True)
         ]
 
-    def frame_input_graph(self, inputs: tuple[Tensor, ...]) -> FrameInputGraph:
-        """The one-frame graph for this batch size, captured on first use into the shared pool."""
-        size = inputs[0].shape[0]
-        if size not in self.frame_input_graphs:
-            pool = next(iter(self.frame_input_graphs.values())).graph.pool() if self.frame_input_graphs else None
-            self.frame_input_graphs[size] = FrameInputGraph(self.project_positions, inputs, pool)
-        return self.frame_input_graphs[size]
-
     @torch.inference_mode()
     def capture_frame_graphs(self) -> None:
-        """Compile and capture frame embedding for every batch size before serving starts.
-
-        Otherwise the first batch of each size would stall all live streams while
-        it compiles. The runner calls this after its own capture, under the
-        default dtype that serving runs with (weight loading changes it, which
-        compiled code guards on). Sampling graphs also key on the batch's top-k,
-        which only requests know; they are captured here for the default
-        sampling policy, which unconfigured sessions use, and for the policies
-        the deployment declares. An undeclared policy captures on its first batch.
-        """
+        """Compile only during startup. Variable prompts and undeclared policies run eagerly."""
         if not self.vllm_config.model_config.enforce_eager:
             self.model.warmup_attention_splits(self.vllm_config)
         if not self.full_cudagraph_enabled or self.frame_input_graphs:
@@ -936,31 +918,23 @@ class DuplexIOForConditionalGeneration(
         self.audio_codec.capture_graphs()
         device = self.channel_emb.device
         max_rows = self.vllm_config.scheduler_config.max_num_seqs
+        project = torch.compile(self.project_positions, fullgraph=True, dynamic=True)
+        sample = torch.compile(self.sample_rows, fullgraph=True, dynamic=True)
+        pool = torch.cuda.graph_pool_handle()
+        # Embedding is branchless. Replay supplies the position kinds and source indices.
         for size in range(1, max_rows + 1):
-            # Live frames without tokens: a no-op, two queries, then the frame's audio.
-            frame = [
-                (Embed.NOOP, 0, 0, 0, 0),
-                (Embed.CELL, AGENT, 0, 0, 0),
-                (Embed.CELL, TOOL_CALL, 0, 0, 0),
-            ]
-            packed = torch.tensor(
-                [
-                    entry
-                    for request in range(size)
-                    for entry in (
-                        *frame,
-                        (Embed.USER_AUDIO, 0, 0, request + 1, 0),
-                        (Embed.AGENT_AUDIO, 0, 0, 0, request + 1),
-                    )
-                ],
-                dtype=torch.long,
-                device=device,
+            positions = size * FRAME_POSITIONS
+            inputs = (
+                torch.zeros(positions, 5, dtype=torch.long, device=device),
+                torch.zeros(size + 1, self.user_asr.output_dim, dtype=torch.float32, device=device),
+                torch.zeros(size + 1, LATENT_DIM, dtype=torch.float32, device=device),
             )
-            user_sources = torch.zeros(size + 1, self.user_asr.output_dim, device=device)
-            agent_sources = torch.zeros(size + 1, LATENT_DIM, device=device)
-            self.frame_input_graph((packed, user_sources, agent_sources))
-        # The default policy, and every policy the deployment declares it will serve
-        # (``additional_config.duplexio_sampling_policies``, SamplingConfig dumps).
+            self.frame_input_graphs[positions] = FrameInputGraph(project, inputs, pool)
+
+        rows = self.channel_emb.new_zeros(max_rows, FRAME_POSITIONS, self.text_config.hidden_size)
+        cfg_agent = self.channel_emb.new_zeros(max_rows, self.cfg_branches - 1, self.text_config.hidden_size)
+        prev_dim = max(1, self.prev_latent_window) * LATENT_DIM
+        prev_latents = self.channel_emb.new_zeros(max_rows, prev_dim, dtype=torch.float32)
         declared = self.vllm_config.additional_config.get("duplexio_sampling_policies", [])
         for policy in (SamplingConfig().model_dump(), *declared):
             sampling = self.resolve_sampling(policy)
@@ -981,39 +955,20 @@ class DuplexIOForConditionalGeneration(
                 dtype=torch.float32,
                 device=device,
             )
-            self.capture_sampling_graphs(parameters, top_k, width)
-
-    def capture_sampling_graphs(self, parameters: Tensor, top_k: int | None, width: int) -> None:
-        """Capture the sampling graphs of one policy (top-k and support width) for every batch size.
-
-        ``parameters`` is one row of the policy's sampling parameters. A batch that
-        later shrinks, e.g. while clients drain their sessions, then never stalls
-        the remaining streams on a compile and capture of its new size.
-        """
-        max_rows = self.vllm_config.scheduler_config.max_num_seqs
-        rows = self.channel_emb.new_zeros(max_rows, FRAME_POSITIONS, self.text_config.hidden_size)
-        cfg_agent = self.channel_emb.new_zeros(max_rows, self.cfg_branches - 1, self.text_config.hidden_size)
-        prev_dim = max(1, self.prev_latent_window) * LATENT_DIM
-        prev_latents = self.channel_emb.new_zeros(max_rows, prev_dim, dtype=torch.float32)
-        parameters = parameters[:1].expand(max_rows, -1).contiguous()
-        for size in range(1, max_rows + 1):
-            key = (size, top_k, width)
-            if key in self.sampling_graphs:
-                continue
-            tensors = (
-                rows[:size],
-                cfg_agent[:size],
-                prev_latents[:size],
-                parameters[:size],
-                self.allow_all_bitmask[:size],
-                self.no_recent_ids[:size],
-            )
-            pool = next(iter(self.sampling_graphs.values())).graph.pool() if self.sampling_graphs else None
-            self.sampling_graphs[key] = FrameInputGraph(
-                partial(self.sample_rows, top_k=top_k, support_width=width),
-                tensors,
-                pool,
-            )
+            parameters = parameters.expand(max_rows, -1).contiguous()
+            draw = partial(sample, top_k=top_k, support_width=width)
+            for size in range(1, max_rows + 1):
+                key = (size, top_k, width)
+                if key not in self.sampling_graphs:
+                    tensors = (
+                        rows[:size],
+                        cfg_agent[:size],
+                        prev_latents[:size],
+                        parameters[:size],
+                        self.allow_all_bitmask[:size],
+                        self.no_recent_ids[:size],
+                    )
+                    self.sampling_graphs[key] = FrameInputGraph(draw, tensors, pool)
 
     def project_positions(self, packed: Tensor, user_sources: Tensor, agent_sources: Tensor) -> tuple[Tensor]:
         """Tensor-only input embeddings of flat positions, shared by all requests.
@@ -1333,8 +1288,9 @@ class DuplexIOForConditionalGeneration(
             prev_latents = rows.new_zeros(len(working_states), LATENT_DIM, dtype=torch.float32)
         inputs = self.sampling_inputs(working_states, rows.device, prefix_only=prefix_only)
         tensors = (rows, cfg_agent_hiddens, prev_latents, inputs.parameters, inputs.tool_bitmask, inputs.recent_ids)
-        if self.full_cudagraph_enabled:
-            graph = self.sampling_graph(tensors, inputs.top_k, inputs.support_width)
+        key = (len(indices), inputs.top_k, inputs.support_width)
+        graph = self.sampling_graphs.get(key) if self.full_cudagraph_enabled else None
+        if graph is not None:
             text_ids, tool_starts, frame_logprobs, support_ids, audio = graph(tensors)
         else:
             text_ids, tool_starts, frame_logprobs, support_ids, audio = self.sample_rows(
@@ -1352,13 +1308,6 @@ class DuplexIOForConditionalGeneration(
             [None] * len(indices),
         )
         return FrameBatch(indices=indices, text=text, audio=audio, hiddens=rows)
-
-    def sampling_graph(self, tensors: tuple[Tensor, ...], top_k: int | None, width: int) -> FrameInputGraph:
-        """The sampling graph for this batch size and policy; a policy's first batch captures all sizes."""
-        key = (tensors[0].shape[0], top_k, width)
-        if key not in self.sampling_graphs:
-            self.capture_sampling_graphs(tensors[3], top_k, width)
-        return self.sampling_graphs[key]
 
     def autocast(self, value: Tensor) -> torch.autocast:
         dtype = self.vllm_config.model_config.dtype

@@ -237,6 +237,7 @@ def flat_gdn(
     positions: Tensor,
     requests: Tensor,
     num_requests: int,
+    output: Tensor,
     *,
     key_heads: int,
     key_dim: int,
@@ -244,10 +245,8 @@ def flat_gdn(
     stream_offset: int = 0,
     num_active_streams: int = NUM_GDN_STREAMS,
     cache_stream_offset: int | None = None,
-) -> Tensor:
-    """Run each position of ``mixed_qkv`` ``(tokens, conv_dim)`` on its stream; returns its core outputs.
-
-    The outputs are ``(tokens, value_heads, value_dim)``.
+) -> None:
+    """Step each stream into a zero-initialized ``(tokens, value_heads, value_dim)`` output.
 
     ``weight`` is the ``(conv_dim, 4)`` causal kernel, ``conv_state`` a
     ``(slots, conv_dim, 3 * streams)`` view and ``recurrent_state``
@@ -264,7 +263,7 @@ def flat_gdn(
     assert recurrent_state.shape[1] >= (cache_stream_offset + num_active_streams) * value_heads
     assert recurrent_state.shape[2:] == (key_dim, value_dim)
     assert recurrent_state.stride()[1:] == (key_dim * value_dim, value_dim, 1)
-    output = torch.zeros((tokens, value_heads, value_dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
+    assert output.shape == (tokens, value_heads, value_dim) and output.is_contiguous()
     segments = num_requests * num_active_streams
     block_v = min(32, triton.next_power_of_2(value_dim))
     flat_gdn_kernel[(triton.cdiv(value_dim, block_v), segments * value_heads)](
@@ -312,7 +311,6 @@ def flat_gdn(
         BLOCK=block,
         num_warps=4,
     )
-    return output
 
 
 __all__ = ["GDN_COLUMNS", "GDN_REQUEST_COLUMNS", "flat_gdn", "gdn_cache_dtypes", "gdn_cache_shapes", "gdn_gates"]

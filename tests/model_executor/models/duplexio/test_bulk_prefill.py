@@ -110,6 +110,7 @@ def model_fixture() -> DuplexIOForConditionalGeneration:
     model.model = TextEmbedding(11)
     model.channel_emb = nn.Parameter(torch.randn(4, 11))
     model.query_emb = nn.Parameter(torch.randn(4, 11))
+    model.register_buffer("_initial_agent_latent", torch.zeros(LATENT_DIM), persistent=False)
     return model
 
 

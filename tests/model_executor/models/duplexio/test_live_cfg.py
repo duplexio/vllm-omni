@@ -146,7 +146,8 @@ def test_cfg_branches_gdn_state_isolation_on_gpu() -> None:
     xs = [x_b0, x_shared.clone(), x_shared.clone()]
     outs = []
     for br in range(k_branches):
-        out = flat_gdn(
+        out = torch.zeros((tokens, hv, vd), dtype=torch.bfloat16, device=device)
+        flat_gdn(
             xs[br],
             weight,
             g,
@@ -157,6 +158,7 @@ def test_cfg_branches_gdn_state_isolation_on_gpu() -> None:
             gdn_pos,
             reqs,
             1,
+            out,
             key_heads=h,
             key_dim=kd,
             value_dim=vd,

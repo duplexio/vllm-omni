@@ -221,6 +221,7 @@ def flat_paged_attention(
     value_cache: Tensor,
     tables: Tensor,
     meta: Tensor,
+    output: Tensor,
     *,
     scale: float,
     ring_slots: int,
@@ -228,7 +229,7 @@ def flat_paged_attention(
     persistent_base: int,
     block_size: int,
     splits: int | None = None,
-) -> Tensor:
+) -> None:
     """Attend ``(tokens, heads, dim)`` queries of whole frames to the paged cache and their own keys.
 
     ``key``/``value`` are the tokens' own ``(tokens, kv_heads, dim)``; the
@@ -273,7 +274,7 @@ def flat_paged_attention(
         num_warps=4,
         num_stages=2,
     )
-    output = torch.empty_like(query)
+    assert output.shape == query.shape
     flat_attention_merge_kernel[(tokens, heads)](
         query,
         key,
@@ -299,7 +300,6 @@ def flat_paged_attention(
         SPLITS=splits,
         num_warps=4,
     )
-    return output
 
 
 __all__ = ["ATTENTION_COLUMNS", "REQUEST", "SELF_KEY", "attention_splits", "flat_paged_attention"]

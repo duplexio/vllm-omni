@@ -57,7 +57,8 @@ def test_flat_attention_matches_masked_softmax(frames: int) -> None:
             )
     meta = meta.to(device)
     scale = dim**-0.5
-    output = flat_paged_attention(
+    output = torch.empty_like(query)
+    flat_paged_attention(
         query,
         key,
         value,
@@ -65,6 +66,7 @@ def test_flat_attention_matches_masked_softmax(frames: int) -> None:
         value_cache,
         tables,
         meta,
+        output,
         scale=scale,
         ring_slots=ring_slots,
         bos_base=bos_base,
@@ -94,7 +96,8 @@ def test_flat_attention_matches_masked_softmax(frames: int) -> None:
         torch.testing.assert_close(output[token].float(), expected, atol=2e-2, rtol=2e-2)
     if frames == 1:
         for explicit_splits in (1, 2, 4, 8, 16, 32):
-            split_out = flat_paged_attention(
+            split_out = torch.empty_like(query)
+            flat_paged_attention(
                 query,
                 key,
                 value,
@@ -102,6 +105,7 @@ def test_flat_attention_matches_masked_softmax(frames: int) -> None:
                 value_cache,
                 tables,
                 meta,
+                split_out,
                 scale=scale,
                 ring_slots=ring_slots,
                 bos_base=bos_base,
@@ -174,7 +178,8 @@ def test_flat_gdn_steps_streams_and_leaves_queries_uncommitted() -> None:
         mixed, weight, g, beta, conv, state, slots, positions, requests, key_heads, key_dim, value_dim
     )
     conv_device, state_device = conv.to(device), state.to(device)
-    output = flat_gdn(
+    output = torch.zeros_like(expected, device=device)
+    flat_gdn(
         mixed.to(device),
         weight.to(device),
         g.to(device),
@@ -185,6 +190,7 @@ def test_flat_gdn_steps_streams_and_leaves_queries_uncommitted() -> None:
         positions.to(device),
         requests.to(device),
         2,
+        output,
         key_heads=key_heads,
         key_dim=key_dim,
         value_dim=value_dim,
