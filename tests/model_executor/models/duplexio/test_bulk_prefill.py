@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Appends become flat frames: text rows leave acoustic state untouched, chunks change nothing."""
+"""Appends become packed frames: text rows leave acoustic state untouched, chunks change nothing."""
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -16,12 +16,12 @@ from vllm_omni.model_executor.models.duplexio.audio_representation import Contin
 from vllm_omni.model_executor.models.duplexio.fastconformer import (
     FastConformerAudioStreamState,
 )
-from vllm_omni.model_executor.models.duplexio.flat_plan import Cursor, Embed, append_frame_count
 from vllm_omni.model_executor.models.duplexio.frame_layout import (
     AGENT,
     FRAME_POSITIONS,
     TOOL_CALL,
 )
+from vllm_omni.model_executor.models.duplexio.frame_plan import Cursor, Embed, append_frame_count
 from vllm_omni.model_executor.models.duplexio.modeling_duplexio import (
     DuplexIOForConditionalGeneration,
     DuplexIORequestState,

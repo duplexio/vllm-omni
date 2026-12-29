@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # ruff: noqa: N803  (Triton constexpr arguments keep their kernel names)
-"""Attention of flat positions over DuplexIO's paged cache.
+"""Attention of packed frame positions over DuplexIO's paged cache.
 
 Every position reads three logical ranges of its request's cache layout
 (``kv_reclamation.DuplexIOKVLayout``): its audio window in the audio ring, the
@@ -32,7 +32,7 @@ LOG2E = 1.4426950408889634
 
 
 @triton.jit
-def flat_attention_partial_kernel(
+def duplexio_paged_attention_partial_kernel(
     q,
     key_cache,
     value_cache,
@@ -158,7 +158,7 @@ def flat_attention_partial_kernel(
 
 
 @triton.jit
-def flat_attention_merge_kernel(
+def duplexio_paged_attention_merge_kernel(
     q,
     self_key,
     self_value,
@@ -213,7 +213,7 @@ def attention_splits(frames: int, kv_heads: int) -> int:
     return min(32, triton.next_power_of_2(triton.cdiv(256, frames * kv_heads)))
 
 
-def flat_paged_attention(
+def duplexio_paged_attention(
     query: Tensor,
     key: Tensor,
     value: Tensor,
@@ -246,7 +246,7 @@ def flat_paged_attention(
     partial = torch.empty((programs, rows, dim), dtype=torch.float32, device=query.device)
     stats = torch.empty((programs, rows, 2), dtype=torch.float32, device=query.device)
     scale_log2 = scale * LOG2E
-    flat_attention_partial_kernel[(frames, kv_heads, splits)](
+    duplexio_paged_attention_partial_kernel[(frames, kv_heads, splits)](
         query,
         key_cache,
         value_cache,
@@ -275,7 +275,7 @@ def flat_paged_attention(
         num_stages=2,
     )
     assert output.shape == query.shape
-    flat_attention_merge_kernel[(tokens, heads)](
+    duplexio_paged_attention_merge_kernel[(tokens, heads)](
         query,
         key,
         value,
@@ -302,4 +302,4 @@ def flat_paged_attention(
     )
 
 
-__all__ = ["ATTENTION_COLUMNS", "REQUEST", "SELF_KEY", "attention_splits", "flat_paged_attention"]
+__all__ = ["ATTENTION_COLUMNS", "REQUEST", "SELF_KEY", "attention_splits", "duplexio_paged_attention"]

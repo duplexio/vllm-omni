@@ -7,19 +7,19 @@ from __future__ import annotations
 import pytest
 import torch
 
-from vllm_omni.model_executor.models.duplexio.flat_plan import (
-    Cursor,
-    Embed,
-    FrameKind,
-    FramePlanner,
-    append_frames,
-)
 from vllm_omni.model_executor.models.duplexio.frame_layout import (
     AGENT,
     FRAME_POSITIONS,
     NUM_GDN_STREAMS,
     TOOL_CALL,
     USER,
+)
+from vllm_omni.model_executor.models.duplexio.frame_plan import (
+    Cursor,
+    Embed,
+    FrameKind,
+    FramePlanner,
+    append_frames,
 )
 from vllm_omni.model_executor.models.duplexio.kv_reclamation import DuplexIOKVLayout
 from vllm_omni.model_executor.models.duplexio.sampling_config import (
@@ -115,7 +115,7 @@ def test_kv_layout_and_gdn_shapes_scale_with_cfg_branches() -> None:
 @torch.inference_mode()
 def test_cfg_branches_gdn_state_isolation_on_gpu() -> None:
     """In-place branch slicing of GDN conv/recurrent caches keeps branches strictly isolated on GPU."""
-    from vllm_omni.model_executor.models.duplexio.stream_gdn import flat_gdn, gdn_gates
+    from vllm_omni.model_executor.models.duplexio.stream_gdn import duplexio_gdn, gdn_gates
 
     device = torch.device("cuda")
     torch.manual_seed(123)
@@ -147,7 +147,7 @@ def test_cfg_branches_gdn_state_isolation_on_gpu() -> None:
     outs = []
     for br in range(k_branches):
         out = torch.zeros((tokens, hv, vd), dtype=torch.bfloat16, device=device)
-        flat_gdn(
+        duplexio_gdn(
             xs[br],
             weight,
             g,

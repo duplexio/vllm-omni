@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # ruff: noqa: N803  (Triton constexpr arguments keep their kernel names)
-"""Per-stream GatedDeltaNet over flat positions, reading and writing each request's cache slot.
+"""Per-stream GatedDeltaNet over packed frame positions, reading and writing each request's cache slot.
 
 A request's slot holds, for each of its six streams, the last three pre-conv
 inputs (``(kernel - 1) * streams`` conv columns, stream-major) and the FP32
@@ -64,7 +64,7 @@ def gdn_gates(a: Tensor, b: Tensor, a_log: Tensor, dt_bias: Tensor) -> tuple[Ten
 
 
 @triton.jit
-def flat_gdn_kernel(
+def duplexio_gdn_kernel(
     x,
     weight,
     g,
@@ -178,7 +178,7 @@ def flat_gdn_kernel(
 
 
 @triton.jit
-def flat_conv_history_kernel(
+def duplexio_conv_history_kernel(
     x,
     conv_state,
     slots,
@@ -226,7 +226,7 @@ def flat_conv_history_kernel(
     tl.store(history + 2 * stride_conv_time, h2, mask=store)
 
 
-def flat_gdn(
+def duplexio_gdn(
     mixed_qkv: Tensor,
     weight: Tensor,
     g: Tensor,
@@ -266,7 +266,7 @@ def flat_gdn(
     assert output.shape == (tokens, value_heads, value_dim) and output.is_contiguous()
     segments = num_requests * num_active_streams
     block_v = min(32, triton.next_power_of_2(value_dim))
-    flat_gdn_kernel[(triton.cdiv(value_dim, block_v), segments * value_heads)](
+    duplexio_gdn_kernel[(triton.cdiv(value_dim, block_v), segments * value_heads)](
         mixed_qkv,
         weight,
         g,
@@ -295,7 +295,7 @@ def flat_gdn(
         num_stages=1,
     )
     block = 256
-    flat_conv_history_kernel[(segments, triton.cdiv(channels, block))](
+    duplexio_conv_history_kernel[(segments, triton.cdiv(channels, block))](
         mixed_qkv,
         conv_state,
         slots,
@@ -313,4 +313,4 @@ def flat_gdn(
     )
 
 
-__all__ = ["GDN_COLUMNS", "GDN_REQUEST_COLUMNS", "flat_gdn", "gdn_cache_dtypes", "gdn_cache_shapes", "gdn_gates"]
+__all__ = ["GDN_COLUMNS", "GDN_REQUEST_COLUMNS", "duplexio_gdn", "gdn_cache_dtypes", "gdn_cache_shapes", "gdn_gates"]

@@ -104,7 +104,7 @@ def test_plan_frames_record_recent_false_preserves_prev_latent_ring() -> None:
     """Extra CFG branches calling plan_frames(..., record_recent=False) must not mutate prev_latent_ring."""
     from types import SimpleNamespace
 
-    from vllm_omni.model_executor.models.duplexio.flat_plan import Cursor, Frame, FrameKind
+    from vllm_omni.model_executor.models.duplexio.frame_plan import Cursor, Frame, FrameKind
     from vllm_omni.model_executor.models.duplexio.modeling_duplexio import (
         DuplexIOForConditionalGeneration,
         PassInputs,

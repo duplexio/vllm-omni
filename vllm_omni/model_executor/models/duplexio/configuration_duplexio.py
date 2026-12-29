@@ -116,7 +116,7 @@ def _text_config(value: dict[str, Any] | PretrainedConfig) -> PretrainedConfig:
     else:
         value = copy.deepcopy(value)
     # vLLM's generic runner gates its own M-RoPE position buffer on rope_parameters;
-    # DuplexIO drives MRotaryEmbedding from FlatStep.rope using duplexio_rope_parameters.
+    # DuplexIO drives MRotaryEmbedding from DuplexIOStepMetadata.rope using duplexio_rope_parameters.
     rope_parameters = value.rope_parameters
     if rope_parameters:
         saved = getattr(value, "duplexio_rope_parameters", None)

@@ -6,10 +6,10 @@ import pytest
 import torch
 
 from tests.model_executor.models.duplexio.test_bulk_prefill import model_fixture, request_state
-from vllm_omni.model_executor.models.duplexio.flat_plan import Embed
 from vllm_omni.model_executor.models.duplexio.flowmap import FlowMap
 from vllm_omni.model_executor.models.duplexio.frame_layout import AGENT, TOOL_CALL
-from vllm_omni.model_executor.models.duplexio.modeling_duplexio import FrameInputGraph
+from vllm_omni.model_executor.models.duplexio.frame_plan import Embed
+from vllm_omni.model_executor.models.duplexio.modeling_duplexio import CUDAGraphRunner
 from vllm_omni.model_executor.models.duplexio.pocket_mimi import LATENT_DIM
 
 
@@ -45,7 +45,7 @@ def test_frame_embedding_graph_matches_independent_requests_and_weight_refresh()
             sources = (user[[0, request + 1]], agent[[0, request + 1]])
             references.append(model.project_positions(single, *sources)[0])
         inputs = (packed, user, agent)
-        graph = FrameInputGraph(model.project_positions, inputs)
+        graph = CUDAGraphRunner(model.project_positions, inputs)
         (actual,) = graph(inputs)
         torch.testing.assert_close(actual, torch.cat(references), rtol=0.02, atol=0.02)
         saved = actual.clone()

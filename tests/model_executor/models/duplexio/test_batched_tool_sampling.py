@@ -21,8 +21,8 @@ from tests.model_executor.models.duplexio.reference_sampling import (
     sample_tool_token,
 )
 from vllm_omni.model_executor.models.duplexio.modeling_duplexio import (
+    CUDAGraphRunner,
     DuplexIOForConditionalGeneration,
-    FrameInputGraph,
 )
 from vllm_omni.model_executor.models.duplexio.tool_calling import (
     ToolCallConstraintCompiler,
@@ -180,7 +180,7 @@ def test_batched_tool_sampling_matches_per_request_tokens_and_calls(device, grap
         def graphed(*tensors, top_k, support_width):
             key = (top_k, support_width)
             if key not in graphs:
-                graphs[key] = FrameInputGraph(partial(eager, top_k=top_k, support_width=support_width), tensors)
+                graphs[key] = CUDAGraphRunner(partial(eager, top_k=top_k, support_width=support_width), tensors)
             return graphs[key](tensors)
 
         model.sample_text = graphed

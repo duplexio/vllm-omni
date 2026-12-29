@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The flat attention and GatedDeltaNet kernels against direct PyTorch references."""
+"""The DuplexIO paged attention and GatedDeltaNet kernels against direct PyTorch references."""
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from vllm_omni.model_executor.models.duplexio.frame_layout import FRAME_POSITIONS, NUM_GDN_STREAMS
-from vllm_omni.model_executor.models.duplexio.stream_attention import ATTENTION_COLUMNS, flat_paged_attention
+from vllm_omni.model_executor.models.duplexio.stream_attention import ATTENTION_COLUMNS, duplexio_paged_attention
 from vllm_omni.model_executor.models.duplexio.stream_gdn import (
-    flat_gdn,
+    duplexio_gdn,
     gdn_gates,
 )
 
@@ -20,7 +20,7 @@ def physical_slot(table: torch.Tensor, logical: int, block_size: int) -> int:
 
 
 @pytest.mark.parametrize("frames", [1, 2, 7])
-def test_flat_attention_matches_masked_softmax(frames: int) -> None:
+def test_paged_attention_matches_masked_softmax(frames: int) -> None:
     torch.manual_seed(frames)
     device = torch.device("cuda")
     heads, kv_heads, dim, block_size = 8, 2, 128, 16
@@ -58,7 +58,7 @@ def test_flat_attention_matches_masked_softmax(frames: int) -> None:
     meta = meta.to(device)
     scale = dim**-0.5
     output = torch.empty_like(query)
-    flat_paged_attention(
+    duplexio_paged_attention(
         query,
         key,
         value,
@@ -97,7 +97,7 @@ def test_flat_attention_matches_masked_softmax(frames: int) -> None:
     if frames == 1:
         for explicit_splits in (1, 2, 4, 8, 16, 32):
             split_out = torch.empty_like(query)
-            flat_paged_attention(
+            duplexio_paged_attention(
                 query,
                 key,
                 value,
@@ -155,7 +155,7 @@ def reference_gdn(mixed, weight, g, beta, conv, state, slots, positions, request
     return output, conv, state
 
 
-def test_flat_gdn_steps_streams_and_leaves_queries_uncommitted() -> None:
+def test_duplexio_gdn_steps_streams_and_leaves_queries_uncommitted() -> None:
     torch.manual_seed(3)
     device = torch.device("cuda")
     key_heads, value_heads, key_dim, value_dim = 2, 4, 32, 32
@@ -179,7 +179,7 @@ def test_flat_gdn_steps_streams_and_leaves_queries_uncommitted() -> None:
     )
     conv_device, state_device = conv.to(device), state.to(device)
     output = torch.zeros_like(expected, device=device)
-    flat_gdn(
+    duplexio_gdn(
         mixed.to(device),
         weight.to(device),
         g.to(device),

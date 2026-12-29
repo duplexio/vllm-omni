@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Host bookkeeping of DuplexIO's flat sequence: appends as frames, frames as positions.
+"""Host bookkeeping of DuplexIO's packed frame sequence: appends as frames, frames as positions.
 
 An append is a list of frames (``frame_layout.FRAME_POSITIONS`` positions
 each), so the scheduler, whose budgets are whole frames, never splits one.

@@ -9,7 +9,7 @@ import torch
 from vllm_omni.model_executor.models.duplexio.fastconformer import (
     FastConformerAudioStreamState,
 )
-from vllm_omni.model_executor.models.duplexio.flat_plan import Cursor
+from vllm_omni.model_executor.models.duplexio.frame_plan import Cursor
 from vllm_omni.model_executor.models.duplexio.modeling_duplexio import (
     DuplexIOForConditionalGeneration,
     DuplexIORequestState,

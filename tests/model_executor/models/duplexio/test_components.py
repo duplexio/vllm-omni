@@ -15,7 +15,7 @@ from vllm_omni.model_executor.models.duplexio.audio_adapters import (
 from vllm_omni.model_executor.models.duplexio.configuration_duplexio import (
     DuplexIOConfig,
 )
-from vllm_omni.model_executor.models.duplexio.frame_layout import FRAME_POSITIONS, SLOT_COUNT
+from vllm_omni.model_executor.models.duplexio.frame_layout import FRAME_POSITIONS
 from vllm_omni.model_executor.models.duplexio.modeling_duplexio import (
     DuplexIOForConditionalGeneration,
     text_suppression_ids,
@@ -31,7 +31,7 @@ from vllm_omni.model_executor.models.duplexio.qwen_backbone import (
     DuplexIOGDNAttentionMetadataBuilder,
     DuplexIOQwenGatedDeltaNetAttention,
     DuplexIOQwenModel,
-    FlatStep,
+    DuplexIOStepMetadata,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -134,7 +134,7 @@ def test_duplexio_text_config_preserves_duplexio_mrope_across_round_trips() -> N
 
 
 def test_flat_step_installs_passes_at_stable_buffers_and_resets_inert() -> None:
-    step = FlatStep(4 * FRAME_POSITIONS, torch.device("cpu"))
+    step = DuplexIOStepMetadata(4 * FRAME_POSITIONS, torch.device("cpu"))
     pointers = (step.positions.data_ptr(), step.rope.data_ptr(), step.requests.data_ptr())
     positions = torch.arange(2 * FRAME_POSITIONS * STEP_COLUMNS, dtype=torch.int32).view(-1, STEP_COLUMNS)
     requests = torch.tensor([[0, 5, 1, 1], [5, 10, 0, 0]], dtype=torch.int32)
@@ -215,7 +215,7 @@ def test_duplexio_gdn_cache_allocation_preserves_fp32_recurrence() -> None:
 
 
 def test_duplexio_gdn_uses_its_own_backend() -> None:
-    """vLLM's stock GDN metadata plans chunks by tokens; flat positions step their own streams."""
+    """vLLM's stock GDN metadata plans chunks by tokens; packed frame positions step their own streams."""
     attention = DuplexIOQwenGatedDeltaNetAttention.__new__(DuplexIOQwenGatedDeltaNetAttention)
     nn.Module.__init__(attention)
 

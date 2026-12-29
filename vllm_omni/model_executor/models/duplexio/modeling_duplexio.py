@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """DuplexIO, a full-duplex speech model that listens and speaks in the same 80 ms frames.
 
-The backbone reads the flat sequence (``frame_layout``): each request appends whole
-frames of positions, laid out by ``flat_plan`` and addressed through ``qwen_backbone.FlatStep``.
+The backbone reads the packed frame sequence (``frame_layout``): each request appends whole
+frames of positions, laid out by ``frame_plan`` and addressed through ``qwen_backbone.DuplexIOStepMetadata``.
 """
 
 from __future__ import annotations
@@ -46,16 +46,6 @@ from vllm_omni.model_executor.models.duplexio.fastconformer import (
     FastConformerEncoder,
     streaming_resample_batch,
 )
-from vllm_omni.model_executor.models.duplexio.flat_plan import (
-    PROMPT,
-    Cursor,
-    Embed,
-    Frame,
-    FrameKind,
-    FramePlanner,
-    Position,
-    append_frames,
-)
 from vllm_omni.model_executor.models.duplexio.flowmap import FlowMap
 from vllm_omni.model_executor.models.duplexio.frame_layout import (
     AGENT,
@@ -71,6 +61,16 @@ from vllm_omni.model_executor.models.duplexio.frame_layout import (
     USER_AUDIO_INDEX,
 )
 from vllm_omni.model_executor.models.duplexio.frame_output import frame_row
+from vllm_omni.model_executor.models.duplexio.frame_plan import (
+    PROMPT,
+    Cursor,
+    Embed,
+    Frame,
+    FrameKind,
+    FramePlanner,
+    Position,
+    append_frames,
+)
 from vllm_omni.model_executor.models.duplexio.pocket_mimi import LATENT_DIM, ContinuousMimiState, PocketMimi
 from vllm_omni.model_executor.models.duplexio.qwen_backbone import (
     STEP_COLUMNS,
@@ -216,7 +216,7 @@ class DuplexIORequestState:
 class PreparedAudio:
     """One scheduled slice of an append, with its audio encoded.
 
-    An append's frames are ``flat_plan.append_frames``; the slice is whole frames.
+    An append's frames are ``frame_plan.append_frames``; the slice is whole frames.
     The opening append holds no live frame.
     """
 
@@ -258,7 +258,7 @@ REPLAY_NAMES = ("text_ids", "user_features", "agent_audio", "audio_mask", "promp
 ReplayRow = tuple[tuple[int, ...], Tensor | None, Tensor | None, bool, bool]
 
 
-class FrameInputGraph:
+class CUDAGraphRunner:
     """Capture a tensor-only function; CPU request state remains outside the graph.
 
     Graphs may share a memory ``pool``: replays run one at a time on one stream,
@@ -349,8 +349,8 @@ class DuplexIOForConditionalGeneration(
             vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
             and not vllm_config.model_config.enforce_eager
         )
-        self.frame_input_graphs: dict[int, FrameInputGraph] = {}
-        self.sampling_graphs: dict[tuple[int, int | None, int], FrameInputGraph] = {}
+        self.frame_input_graphs: dict[int, CUDAGraphRunner] = {}
+        self.sampling_graphs: dict[tuple[int, int | None, int], CUDAGraphRunner] = {}
         self.pad_token_id = config.pad_token_id
         self.silence_token_id = config.silence_token_id
         hidden_size = self.text_config.hidden_size
@@ -369,7 +369,7 @@ class DuplexIOForConditionalGeneration(
         self.channel_emb = nn.Parameter(torch.zeros(len(TEXT_STREAM_NAMES), hidden_size))
         # Learned query embeddings per stream for live frames without an emitted token.
         self.query_emb = nn.Parameter(torch.zeros(len(TEXT_STREAM_NAMES), hidden_size))
-        # The step's flat addressing, installed before the backbone runs.
+        # The step's step addressing, installed before the backbone runs.
         self.step = self.model.step
         self.step_inputs: PassInputs | None = None
         if self.cfg_branches > 1:
@@ -929,7 +929,7 @@ class DuplexIOForConditionalGeneration(
                 torch.zeros(size + 1, self.user_asr.output_dim, dtype=torch.float32, device=device),
                 torch.zeros(size + 1, LATENT_DIM, dtype=torch.float32, device=device),
             )
-            self.frame_input_graphs[positions] = FrameInputGraph(project, inputs, pool)
+            self.frame_input_graphs[positions] = CUDAGraphRunner(project, inputs, pool)
 
         rows = self.channel_emb.new_zeros(max_rows, FRAME_POSITIONS, self.text_config.hidden_size)
         cfg_agent = self.channel_emb.new_zeros(max_rows, self.cfg_branches - 1, self.text_config.hidden_size)
@@ -968,12 +968,12 @@ class DuplexIOForConditionalGeneration(
                         self.allow_all_bitmask[:size],
                         self.no_recent_ids[:size],
                     )
-                    self.sampling_graphs[key] = FrameInputGraph(draw, tensors, pool)
+                    self.sampling_graphs[key] = CUDAGraphRunner(draw, tensors, pool)
 
     def project_positions(self, packed: Tensor, user_sources: Tensor, agent_sources: Tensor) -> tuple[Tensor]:
-        """Tensor-only input embeddings of flat positions, shared by all requests.
+        """Tensor-only input embeddings of packed frame positions, shared by all requests.
 
-        ``packed`` is ``(positions, 5)``: the ``flat_plan.Embed`` kind, the token
+        ``packed`` is ``(positions, 5)``: the ``frame_plan.Embed`` kind, the token
         id or cell slot, the token's stream, and the position's row in
         ``user_sources`` and ``agent_sources``, whose row zero is silence.
         """
