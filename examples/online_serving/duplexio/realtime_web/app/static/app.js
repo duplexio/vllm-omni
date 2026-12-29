@@ -16,6 +16,7 @@
   const opusDecoderConfig = { codec: 'opus', sampleRate: outputRate, numberOfChannels: 1 };
   const tools = Array.isArray(config.tools) ? config.tools : [];
 
+  const micButton = document.getElementById('mic');
   const startButton = document.getElementById('start');
   const muteButton = document.getElementById('mute');
   const recordButton = document.getElementById('record');
@@ -673,7 +674,49 @@
     }));
   }
 
+  let captureFramesReady = 0;
+  let captureWarmupResolve = null;
+
+  function updateMicButton() {
+    if (!micButton) return;
+    const ready = Boolean(mediaStream && mediaStream.getAudioTracks().some((t) => t.readyState === 'live'));
+    micButton.textContent = ready ? 'Mic ready' : 'Enable mic';
+    micButton.setAttribute('aria-pressed', String(ready));
+  }
+
+  async function releaseAudioHardware() {
+    if (mediaStream) mediaStream.getTracks().forEach((track) => track.stop());
+    if (captureContext) await captureContext.close().catch(() => {});
+    if (playbackContext) await playbackContext.close().catch(() => {});
+    mediaStream = null;
+    captureContext = null;
+    captureNode = null;
+    playbackContext = null;
+    playbackNode = null;
+    recordingMicSource = null;
+    recordingMerger = null;
+    recordingNode = null;
+    recordingSink = null;
+    captureFramesReady = 0;
+    captureWarmupResolve = null;
+    meterFill.style.width = '0%';
+    updateMicButton();
+  }
+
   async function openAudio() {
+    const live = Boolean(
+      mediaStream
+      && captureContext
+      && playbackContext
+      && mediaStream.getAudioTracks().some((t) => t.readyState === 'live')
+    );
+    if (live) {
+      if (captureContext.state === 'suspended') await captureContext.resume();
+      if (playbackContext.state === 'suspended') await playbackContext.resume();
+      updateMicButton();
+      return;
+    }
+    await releaseAudioHardware();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error('Microphone access requires HTTPS; open the page over HTTPS or on localhost.');
     }
@@ -733,7 +776,7 @@
         log('microphone capture failed (track ended) — check the input device');
         detailElement.textContent = 'Microphone stopped';
         setStatus('Microphone lost', 'error');
-        stopSession();
+        stopSession({ releaseAudio: true });
       });
       track.addEventListener('mute', () => log('microphone muted by the system'));
       track.addEventListener('unmute', () => log('microphone resumed'));
@@ -749,8 +792,19 @@
     captureNode = new AudioWorkletNode(captureContext, 'duplexio-capture', {
       processorOptions: { frameMs },
     });
+    captureFramesReady = 0;
+    const warmupDone = new Promise((resolve) => {
+      captureWarmupResolve = resolve;
+      setTimeout(resolve, 1200);
+    });
     captureNode.port.onmessage = (event) => {
       const pcm = new Int16Array(event.data);
+      captureFramesReady += 1;
+      if (captureFramesReady >= 4 && captureWarmupResolve) {
+        const done = captureWarmupResolve;
+        captureWarmupResolve = null;
+        done();
+      }
       updateMeter(pcm);
       sendCapture(pcm);
     };
@@ -759,6 +813,8 @@
     source.connect(captureNode);
     captureNode.connect(silentSink).connect(captureContext.destination);
     await captureContext.resume();
+    await warmupDone;
+    updateMicButton();
 
     recordingMicSource = playbackContext.createMediaStreamSource(mediaStream);
     recordingMerger = playbackContext.createChannelMerger(2);
@@ -989,7 +1045,7 @@
     if (event.type) log(event.type);
   }
 
-  async function stopSession() {
+  async function stopSession({ releaseAudio = false } = {}) {
     const closingSocket = socket;
     socket = null;
     running = false;
@@ -1005,21 +1061,9 @@
       closingSocket.close(1000, 'client stop');
     }
     if (playbackNode) playbackNode.port.postMessage({ type: 'clear' });
-    if (mediaStream) mediaStream.getTracks().forEach((track) => track.stop());
-    if (captureContext) await captureContext.close().catch(() => {});
-    if (playbackContext) await playbackContext.close().catch(() => {});
-    mediaStream = null;
-    captureContext = null;
-    captureNode = null;
-    playbackContext = null;
-    playbackNode = null;
-    recordingMicSource = null;
-    recordingMerger = null;
-    recordingNode = null;
-    recordingSink = null;
+    if (releaseAudio) await releaseAudioHardware();
     responseId = null;
     muted = false;
-    meterFill.style.width = '0%';
     startButton.textContent = 'Start session';
     startButton.classList.remove('active');
     muteButton.textContent = 'Mute';
@@ -1030,6 +1074,7 @@
     samplingPicker.disabled = false;
     toolPicker.disabled = false;
     updateRecordingButton();
+    updateMicButton();
     setStatus('Offline');
     detailElement.textContent = 'No active connection';
   }
@@ -1075,6 +1120,29 @@
     }
   }
 
+  if (micButton) {
+    micButton.addEventListener('click', async () => {
+      if (running) return;
+      const ready = Boolean(mediaStream && mediaStream.getAudioTracks().some((t) => t.readyState === 'live'));
+      if (ready) {
+        await releaseAudioHardware();
+        log('microphone released');
+        return;
+      }
+      micButton.disabled = true;
+      detailElement.textContent = 'Requesting microphone access';
+      try {
+        await openAudio();
+        detailElement.textContent = 'Microphone ready';
+        log('microphone ready');
+      } catch (error) {
+        log(`microphone failed: ${error.message || error}`);
+        detailElement.textContent = error.message || String(error);
+      } finally {
+        micButton.disabled = false;
+      }
+    });
+  }
   startButton.addEventListener('click', () => {
     if (running) stopSession();
     else startSession();
@@ -1099,5 +1167,5 @@
   populateVoices();
   populateSampling();
   populateTools();
-  window.addEventListener('beforeunload', () => stopSession());
+  window.addEventListener('beforeunload', () => stopSession({ releaseAudio: true }));
 })();
