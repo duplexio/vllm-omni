@@ -38,6 +38,9 @@
   const audioVoiceGuidance = document.getElementById('audio-voice-guidance');
   const audioGuidanceRescale = document.getElementById('audio-guidance-rescale');
   const agentEmitTemperature = document.getElementById('agent-emit-temperature');
+  const agentEmitThreshold = document.getElementById('agent-emit-threshold');
+  const toolEmitTemperature = document.getElementById('tool-emit-temperature');
+  const toolEmitThreshold = document.getElementById('tool-emit-threshold');
   const toolPicker = document.getElementById('tool-picker');
   const statusElement = document.getElementById('status');
   const statusLabel = document.getElementById('status-label');
@@ -256,6 +259,7 @@
     const text = sampling.agent?.content || {};
     const audio = sampling.audio || {};
     const emit = sampling.agent?.emission || {};
+    const toolEmit = sampling.tool?.emission || {};
     textTemperature.value = floatValue(text.temperature);
     textTopK.value = text.top_k ?? '';
     textTopP.value = floatValue(text.top_p);
@@ -266,6 +270,9 @@
     if (audioVoiceGuidance) audioVoiceGuidance.value = floatValue(audio.voice_guidance);
     if (audioGuidanceRescale) audioGuidanceRescale.value = floatValue(audio.guidance_rescale);
     agentEmitTemperature.value = floatValue(emit.temperature);
+    if (agentEmitThreshold) agentEmitThreshold.value = floatValue(emit.threshold);
+    if (toolEmitTemperature) toolEmitTemperature.value = floatValue(toolEmit.temperature);
+    if (toolEmitThreshold) toolEmitThreshold.value = floatValue(toolEmit.threshold);
   }
 
   function samplingNumber(input) {
@@ -303,11 +310,24 @@
       if (value !== null) audio[name] = value;
     }
     const emitTemperature = samplingNumber(agentEmitTemperature);
+    const emitThreshold = agentEmitThreshold ? samplingNumber(agentEmitThreshold) : null;
+    const agentEmission = {};
+    if (emitTemperature !== null) agentEmission.temperature = emitTemperature;
+    if (emitThreshold !== null) agentEmission.threshold = emitThreshold;
+
+    const toolEmitTempVal = toolEmitTemperature ? samplingNumber(toolEmitTemperature) : null;
+    const toolEmitThreshVal = toolEmitThreshold ? samplingNumber(toolEmitThreshold) : null;
+    const toolEmission = {};
+    if (toolEmitTempVal !== null) toolEmission.temperature = toolEmitTempVal;
+    else if (emitTemperature !== null) toolEmission.temperature = emitTemperature;
+    if (toolEmitThreshVal !== null) toolEmission.threshold = toolEmitThreshVal;
+    const hasCustomTool = toolEmitTempVal !== null || toolEmitThreshVal !== null;
     return {
       agent: {
         content: text,
-        emission: emitTemperature === null ? {} : { temperature: emitTemperature },
+        emission: agentEmission,
       },
+      ...(hasCustomTool ? { tool: { content: text, emission: toolEmission } } : {}),
       ...(Object.keys(audio).length ? { audio } : {}),
     };
   }

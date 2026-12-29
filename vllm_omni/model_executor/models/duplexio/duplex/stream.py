@@ -65,8 +65,22 @@ class DuplexIOStream:
         self.inputs: asyncio.Queue[StreamingInput] = asyncio.Queue()
         self.tool_generation = 0
         self._opened = False
+        self._opening_pending = False
         params = stage_sampling_params(tuple(engine.default_sampling_params_list))
         self.outputs = engine.generate(self.stream(), sampling_params_list=list(params), request_id=request_id)
+        if runtime_config["duplexio_start_role"] == "agent":
+            self._opened = True
+            self._opening_pending = True
+            prompt_token_ids, fields = append_fields(
+                self.runtime_config,
+                b"",
+                prefix=True,
+                prefix_only=True,
+                tool_token_ids=[],
+                tool_generation=0,
+                decode_audio=False,
+            )
+            self.put(prompt_token_ids, fields, final=False)
 
     @classmethod
     def open(
@@ -155,6 +169,13 @@ class DuplexIOStream:
         """The oldest uncollected append's outputs, through the one that predicts."""
         outputs = []
         async with asyncio.timeout(self.timeout):
+            if self._opening_pending:
+                self._opening_pending = False
+                while True:
+                    output = await anext(self.outputs)
+                    outputs.append(output.multimodal_output)
+                    if frame_fields(outputs[-1])["predicted"]:
+                        break
             while True:
                 output = await anext(self.outputs)
                 outputs.append(output.multimodal_output)

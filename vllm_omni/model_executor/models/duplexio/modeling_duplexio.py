@@ -411,6 +411,7 @@ class DuplexIOForConditionalGeneration(
             max_rows=vllm_config.scheduler_config.max_num_seqs,
         ).configure_precision()
         self.audio_representation = ContinuousAudioRepresentation(LATENT_DIM)
+        self._initial_agent_latent = torch.zeros(LATENT_DIM, dtype=self.channel_emb.dtype)
         prev_latent_window = int(config.flowmap_config.get("prev_latent_window") or 0)
         if prev_latent_window == 0 and config.flowmap_config.get("use_prev_latent", False):
             prev_latent_window = 1
@@ -593,6 +594,7 @@ class DuplexIOForConditionalGeneration(
                 state.system_token_ids,
                 tuple(duplex["duplexio_tool_token_ids"]),
                 opening=prefix,
+                prefix_only=duplex["duplexio_prefix_only"],
             )
             if len(state.frames) != append_frame_count:
                 raise ValueError("DuplexIO append frames do not match its prefix, live frame and tool result")
@@ -973,6 +975,7 @@ class DuplexIOForConditionalGeneration(
                         sampling.text_guidance,
                         sampling.voice_guidance,
                         sampling.guidance_rescale,
+                        0.0,
                     )
                 ],
                 dtype=torch.float32,
@@ -1125,7 +1128,8 @@ class DuplexIOForConditionalGeneration(
         # The next frame's inputs that are known on the device now; the sampled
         # ids reach the request once the step is finalized on the host.
         for index, row in rows.items():
-            states[index].agent_latent = predicted_audio[row]
+            if not infos[index]["duplex"]["duplexio_prefix_only"]:
+                states[index].agent_latent = predicted_audio[row]
             states[index].pending_output = step
         if batch is None:
             self._forced_next_token_ids = [self.silence_token_id] * len(infos)
@@ -1322,11 +1326,12 @@ class DuplexIOForConditionalGeneration(
                 ]
             )
         working_states = [infos[index]["duplexio_working_state"] for index in indices]
+        prefix_only = [bool(infos[index]["duplex"]["duplexio_prefix_only"]) for index in indices]
         if self.prev_latent_window > 0:
             prev_latents = torch.stack([torch.cat(state.prev_latent_ring, dim=-1).float() for state in working_states])
         else:
             prev_latents = rows.new_zeros(len(working_states), LATENT_DIM, dtype=torch.float32)
-        inputs = self.sampling_inputs(working_states, rows.device)
+        inputs = self.sampling_inputs(working_states, rows.device, prefix_only=prefix_only)
         tensors = (rows, cfg_agent_hiddens, prev_latents, inputs.parameters, inputs.tool_bitmask, inputs.recent_ids)
         if self.full_cudagraph_enabled:
             graph = self.sampling_graph(tensors, inputs.top_k, inputs.support_width)
@@ -1429,21 +1434,28 @@ class DuplexIOForConditionalGeneration(
         )
         return logits, emit_logits
 
-    def sampling_inputs(self, states: list[DuplexIORequestState], device: torch.device) -> SamplingInputs:
+    def sampling_inputs(
+        self,
+        states: list[DuplexIORequestState],
+        device: torch.device,
+        *,
+        prefix_only: list[bool] | None = None,
+    ) -> SamplingInputs:
         """Resolve each row's policy and tool state on the host, with one upload each."""
         vocab_size = self.text_config.vocab_size
+        prefix_flags = [False] * len(states) if prefix_only is None else prefix_only
         parameters: list[tuple[float, ...]] = []
         constraints: list[ToolCallConstraintState | None] = []
         streams: list[TokenSamplingOptions] = []
         pending: list[int] = []
         calling: list[int] = []
-        for row, state in enumerate(states):
+        for row, (state, is_prefix) in enumerate(zip(states, prefix_flags, strict=True)):
             # Rows inside a call, or forced to start one, sample under its grammar.
             # Idle rows draw a start decision and, speculatively, the call's first
             # token, so the host only commits what the device already chose.
             constraint = state.tool_call_constraint
             tool_state = 0
-            if constraint is not None and constraint.enabled:
+            if not is_prefix and constraint is not None and constraint.enabled:
                 if constraint.active or constraint.force_next_call:
                     if not constraint.active:
                         constraint.begin()
@@ -1462,6 +1474,7 @@ class DuplexIOForConditionalGeneration(
                     state.sampling.text_guidance,
                     state.sampling.voice_guidance,
                     state.sampling.guidance_rescale,
+                    1.0 if is_prefix else 0.0,
                 )
             )
             streams += (state.sampling.agent, state.sampling.user)
@@ -1540,9 +1553,10 @@ class DuplexIOForConditionalGeneration(
                 text.tool_calls[row] = self.tool_call_compiler.take_completed_call(constraint)
 
     def resolve_sampling(self, sampling: Mapping[str, Any]) -> RequestSampling:
-        """Validate a session's sampling once; agent text and tool calls share the agent policy."""
+        """Validate a session's sampling once; ``tool`` inherits ``agent`` when omitted."""
         config = SamplingConfig.model_validate(sampling)
-        agent, user = (
+        tool_policy = config.agent if config.tool is None else config.tool
+        agent, tool, user = (
             TokenSamplingOptions(
                 policy.content.temperature,
                 policy.content.top_k,
@@ -1550,9 +1564,14 @@ class DuplexIOForConditionalGeneration(
                 policy.content.repetition_penalty,
                 policy.content.repetition_window,
             )
-            for policy in (config.agent, config.user)
+            for policy in (config.agent, tool_policy, config.user)
         )
-        emit = (config.agent.emission.temperature, config.agent.emission.temperature, config.user.emission.temperature)
+        emit = (config.agent.emission.temperature, tool_policy.emission.temperature, config.user.emission.temperature)
+        emit_bias = (
+            config.agent.emission.logit_bias(),
+            tool_policy.emission.logit_bias(),
+            config.user.emission.logit_bias(),
+        )
         flow_temperature = config.audio.temperature
         text_guidance = config.audio.text_guidance
         voice_guidance = config.audio.voice_guidance
@@ -1572,7 +1591,14 @@ class DuplexIOForConditionalGeneration(
             flow_temperature=self.config.flowmap_config["sampling_temperature"]
             if flow_temperature is None
             else flow_temperature,
-            parameters=sampling_parameters(agent, user, emit, self.text_config.vocab_size),
+            parameters=sampling_parameters(
+                agent,
+                user,
+                emit,
+                self.text_config.vocab_size,
+                tool=tool,
+                emit_bias=emit_bias,
+            ),
             text_guidance=text_guidance,
             voice_guidance=voice_guidance,
             guidance_rescale=config.audio.guidance_rescale,
@@ -1683,9 +1709,27 @@ class DuplexIOForConditionalGeneration(
             state.output_mimi = cache
         return [value[0, 0] for value in decoded]
 
+    @torch.inference_mode()
+    def _compute_initial_agent_latent(self) -> None:
+        """Normalized encoding of one silent frame (80 ms of zeros), matching training."""
+        device = self.channel_emb.device
+        silent = torch.zeros(1, 1, FRAME_SIZE, device=device, dtype=torch.float32)
+        (encoded,), _ = self.audio_codec.encode_batch([silent], [self.audio_codec.new_state(1)])
+        self._initial_agent_latent = (
+            self.audio_representation.normalize(encoded[0].T)[0].to(dtype=self.channel_emb.dtype).clone()
+        )
+
     def initial_agent_latents(self, frames: int) -> Tensor:
         """Placeholder before the first prediction and on text-only rows."""
-        return self.channel_emb.new_zeros(frames, LATENT_DIM)
+        return (
+            self._initial_agent_latent.to(
+                device=self.channel_emb.device,
+                dtype=self.channel_emb.dtype,
+            )
+            .unsqueeze(0)
+            .expand(frames, -1)
+            .clone()
+        )
 
     # The checkpoint carries the user ASR's whole RNN-T; the model reads only its encoder.
     # Applied in order: checkpoints nest the backbone under ``llm.base_model``
@@ -1706,6 +1750,8 @@ class DuplexIOForConditionalGeneration(
 
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
         loaded = AutoWeightsLoader(self).load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        if any(name.startswith(("audio_codec.", "audio_representation.")) for name in loaded):
+            self._compute_initial_agent_latent()
         if any(name.startswith("user_asr.") for name in loaded):
             self.user_asr.capture_graphs()
         return loaded

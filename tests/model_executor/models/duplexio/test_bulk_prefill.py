@@ -130,11 +130,12 @@ def append_info(
     state: DuplexIORequestState,
     *,
     prefix: bool = False,
+    prefix_only: bool = False,
     tool: tuple[int, ...] = (),
     pcm: bytes | None = None,
 ):
     """One whole append: the opening (voice prompt and system tokens) if prefix, else a live frame; then tools."""
-    frames = append_frame_count(2, len(state.system_token_ids), len(tool), opening=prefix)
+    frames = append_frame_count(2, len(state.system_token_ids), len(tool), opening=prefix, prefix_only=prefix_only)
     return {
         "duplexio_model_state": state,
         "duplex_token_offset": 0,
@@ -142,14 +143,15 @@ def append_info(
         "duplex": {
             "frame_count": frames,
             "duplexio_prefix": prefix,
+            "duplexio_prefix_only": prefix_only,
             "duplexio_tool_token_ids": list(tool),
             "duplexio_tool_generation": 0,
             "duplexio_given_frame": None,
-            "decode_audio": True,
+            "decode_audio": not prefix_only,
             "epoch": 0,
             "turn_id": 0,
             "final": False,
-            "pcm": b"" if prefix else torch.zeros(1920).numpy().tobytes() if pcm is None else pcm,
+            "pcm": b"" if (prefix or prefix_only) else torch.zeros(1920).numpy().tobytes() if pcm is None else pcm,
             "runtime_config": {"duplexio_record_inputs": True, "duplexio_record_hiddens": False},
         },
     }
