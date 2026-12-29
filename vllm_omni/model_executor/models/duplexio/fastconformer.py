@@ -346,7 +346,7 @@ class FastConformerGraph:
         def run() -> tuple[Tensor, FastConformerStreamState]:
             # The encoder rewrites its padding caches in place, so those get private
             # copies; the key and value windows, the bulk of the state, are only read.
-            tensors = self.layout.views(self.state.flat)
+            tensors = self.layout.views(self.state.packed)
             count = self.layout.kv_tensors
             private = [*tensors[:count], *(tensor.clone() for tensor in tensors[count:])]
             return encode(self.features, FastConformerStreamState(*self.layout.containers(private)))
