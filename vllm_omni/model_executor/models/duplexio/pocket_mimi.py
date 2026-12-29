@@ -358,15 +358,13 @@ class StreamingMultiheadAttention(nn.Module):
             mask.view(1, 1, t, k_cache.shape[1]),
             dropout_p=0.0,
         )
-        # The next query can see at most context - 1 previous keys. Clone the
-        # retained window so a large prefill allocation is actually released.
-        keep = min(self.context - 1, k_cache.shape[1])
-        start = k_cache.shape[1] - keep
-        new_state = AttentionState(
-            k=k_cache[:, start:].clone(),
-            v=v_cache[:, start:].clone(),
-            seq_len=state.seq_len + t,
-        )
+        # cat already owns fresh storage. Only copy when dropping old keys
+        # so a short retained window cannot pin an entire prefill allocation.
+        start = k_cache.shape[1] - (self.context - 1)
+        if start > 0:
+            k_cache = k_cache[:, start:].clone()
+            v_cache = v_cache[:, start:].clone()
+        new_state = AttentionState(k=k_cache, v=v_cache, seq_len=state.seq_len + t)
         return (
             self.out_proj(y.transpose(1, 2).reshape(b, t, self.embed_dim)),
             new_state,
@@ -872,6 +870,11 @@ class PocketMimi(nn.Module):
         outputs = {}
         updated = {}
         for indices in groups.values():
+            # A request alone at its cache length already has batch dimension one.
+            if len(indices) == 1:
+                (index,) = indices
+                outputs[index], updated[index] = operation(inputs[index], states[index])
+                continue
             with torch.profiler.record_function("duplexio.mimi_cache_pack"):
                 state = map_mimi_tensors(lambda *values: torch.cat(values), *(states[index] for index in indices))
             with torch.profiler.record_function("duplexio.mimi_compute"):

@@ -225,7 +225,7 @@ class DuplexIOFlashAttentionImpl(FlashAttentionImpl):
         pages = tables[request.long(), torch.div(logical, layout.block_size, rounding_mode="floor").long()]
         slots = (pages.long() * layout.block_size + logical % layout.block_size).masked_fill(~written, -1)
         reshape_and_cache_flash(key, value, keys, values, slots, self.kv_cache_dtype, layer._k_scale, layer._v_scale)
-        attended = flat_paged_attention(
+        flat_paged_attention(
             query.view(tokens, self.num_heads, self.head_size),
             key,
             value,
@@ -233,13 +233,13 @@ class DuplexIOFlashAttentionImpl(FlashAttentionImpl):
             values,
             tables,
             step[:, ATTENTION],
+            output[:tokens].view(tokens, self.num_heads, self.head_size),
             scale=self.scale,
             ring_slots=layout.ring_slots,
             bos_base=layout.bos_base,
             persistent_base=layout.persistent_base,
             block_size=layout.block_size,
         )
-        output[:tokens].copy_(attended.reshape(output[:tokens].shape))
         return output
 
 
@@ -524,7 +524,7 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         g, beta = gdn_gates(a[:tokens], b[:tokens], self.A_log, self.dt_bias)
         weight = self.conv1d.weight.squeeze(1)
         if cfg_branches == 1:
-            core_attn_out[:tokens] = flat_gdn(
+            flat_gdn(
                 mixed_qkv,
                 weight,
                 g,
@@ -535,6 +535,7 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 self.step.positions[:tokens, GDN],
                 requests[0],
                 num_requests,
+                core_attn_out[:tokens],
                 key_heads=self.num_k_heads // self.tp_size,
                 key_dim=self.head_k_dim,
                 value_dim=self.head_v_dim,
@@ -546,7 +547,7 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         for idx, branch in enumerate(branches):
             sl = slice(idx * branch_tokens, (idx + 1) * branch_tokens)
             pos_sl = slice(branch * branch_tokens, (branch + 1) * branch_tokens)
-            core_attn_out[sl] = flat_gdn(
+            flat_gdn(
                 mixed_qkv[sl],
                 weight,
                 g[sl],
@@ -557,6 +558,7 @@ class DuplexIOQwenGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 self.step.positions[pos_sl, GDN],
                 requests[branch],
                 num_requests,
+                core_attn_out[sl],
                 key_heads=self.num_k_heads // self.tp_size,
                 key_dim=self.head_k_dim,
                 value_dim=self.head_v_dim,
@@ -686,25 +688,24 @@ class DuplexIOAgentGDN(nn.Module):
             agent_rec = recurrent_state[
                 :, branch * rec_heads + 2 * full_hv : branch * rec_heads + 2 * full_hv + self.num_v_heads, :, :
             ]
-            output[sl].copy_(
-                flat_gdn(
-                    mixed_qkv[sl].contiguous(),
-                    w,
-                    g[sl].contiguous(),
-                    beta[sl].contiguous(),
-                    agent_conv,
-                    agent_rec,
-                    slots,
-                    parent.step.positions[pos_sl, GDN],
-                    requests[branch],
-                    num_requests,
-                    key_heads=self.num_k_heads,
-                    key_dim=self.head_k_dim,
-                    value_dim=self.head_v_dim,
-                    stream_offset=2,
-                    num_active_streams=1,
-                    cache_stream_offset=0,
-                )
+            flat_gdn(
+                mixed_qkv[sl].contiguous(),
+                w,
+                g[sl].contiguous(),
+                beta[sl].contiguous(),
+                agent_conv,
+                agent_rec,
+                slots,
+                parent.step.positions[pos_sl, GDN],
+                requests[branch],
+                num_requests,
+                output[sl],
+                key_heads=self.num_k_heads,
+                key_dim=self.head_k_dim,
+                value_dim=self.head_v_dim,
+                stream_offset=2,
+                num_active_streams=1,
+                cache_stream_offset=0,
             )
 
     def forward(
@@ -717,7 +718,7 @@ class DuplexIOAgentGDN(nn.Module):
         z = self.in_proj_z(hidden_states)
         b = self.in_proj_b(hidden_states).contiguous()
         a = self.in_proj_a(hidden_states).contiguous()
-        core = torch.empty((tokens, self.num_v_heads, self.head_v_dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
+        core = torch.zeros((tokens, self.num_v_heads, self.head_v_dim), dtype=mixed_qkv.dtype, device=mixed_qkv.device)
         torch.ops.duplexio_mot.agent_gdn_core(mixed_qkv, b, a, core, parent.prefix)
         normed = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
         return self.out_proj(normed.reshape(tokens, self.value_dim))
@@ -1037,6 +1038,7 @@ class DuplexIOQwenModel(nn.Module):
             (vllm_config.scheduler_config.max_num_seqs, layout.max_blocks), dtype=torch.int32, device=device
         )
         max_splits = attention_splits(1, full_layer.num_kv_heads)
+        warmup_output = torch.empty_like(query)
         splits = 1
         while splits <= max_splits:
             flat_paged_attention(
@@ -1047,6 +1049,7 @@ class DuplexIOQwenModel(nn.Module):
                 values,
                 tables,
                 self.step.positions[:FRAME_POSITIONS, ATTENTION],
+                warmup_output,
                 scale=full_layer.attn.impl.scale,
                 ring_slots=layout.ring_slots,
                 bos_base=layout.bos_base,
